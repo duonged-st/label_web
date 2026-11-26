@@ -31,6 +31,7 @@ const validateAnnotation = (body, classes) => {
   const activeIds = new Set(classes.filter((item) => item.active).map((item) => item.id));
   const ids = new Set();
   let pointCount = 0;
+  let runCount = 0;
   const finite = (value, min, max) => typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
   const readBox = (box) => {
     if (!box || !finite(box.x, 0, width) || !finite(box.y, 0, height) ||
@@ -43,6 +44,20 @@ const validateAnnotation = (body, classes) => {
     if (pointCount > 200000 || !value || !finite(value.x, 0, width) || !finite(value.y, 0, height)) fail('Tọa độ vùng không hợp lệ hoặc có quá nhiều điểm.');
     return { x: value.x, y: value.y };
   };
+  const readRasterRuns = (runs, box) => {
+    if (!Object.values(box).every(Number.isInteger) ||
+        !Array.isArray(runs) || !runs.length || runs.length % 2) fail('Mask raster không hợp lệ.');
+    runCount += runs.length / 2;
+    if (runCount > 60000) fail('Annotation vượt giới hạn 60.000 dải pixel mask.');
+    let previousEnd = 0;
+    for (let i = 0; i < runs.length; i += 2) {
+      const start = runs[i], length = runs[i + 1];
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < previousEnd || length < 1 ||
+          start + length > box.width * box.height || start % box.width + length > box.width) fail('Dải pixel mask không hợp lệ.');
+      previousEnd = start + length;
+    }
+    return runs;
+  };
   const normalized = regions.map((region) => {
     if (!region || typeof region.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(region.id) || ids.has(region.id)) fail('ID vùng không hợp lệ hoặc trùng nhau.');
     ids.add(region.id);
@@ -50,8 +65,10 @@ const validateAnnotation = (body, classes) => {
     if (!['polygon', 'brush', 'ellipse', 'box'].includes(region.type)) fail('Loại vùng không được hỗ trợ.');
     const result = { id: region.id, classId: region.classId, type: region.type, visible: region.visible !== false };
     if (region.baseShape !== undefined) {
-      if (region.type !== 'brush' || !region.baseShape || !['box', 'ellipse'].includes(region.baseShape.type)) fail('Hình gốc của mask chuyển từ ROI không hợp lệ.');
-      result.baseShape = { type: region.baseShape.type, box: readBox(region.baseShape.box) };
+      const { type, box, runs } = region.baseShape || {};
+      if (region.type !== 'brush' || !['box', 'ellipse', 'rle'].includes(type)) fail('Hình gốc của mask chuyển từ ROI không hợp lệ.');
+      result.baseShape = { type, box: readBox(box) };
+      if (type === 'rle') result.baseShape.runs = readRasterRuns(runs, result.baseShape.box);
     }
     if (region.type === 'polygon') {
       if (!Array.isArray(region.points) || region.points.length < 3) fail('Polygon cần ít nhất 3 điểm.');

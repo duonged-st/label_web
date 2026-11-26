@@ -1,3 +1,5 @@
+import { forEachRasterRun } from './rasterMask.js';
+
 export const isMask = (region) => region.type === 'polygon' || region.type === 'brush';
 export const roiToMask = (region) => {
   if (!['box', 'ellipse'].includes(region.type) || !region.box) throw new Error('Hãy chọn Ellipse hoặc Box ROI để tạo mask.');
@@ -55,7 +57,14 @@ export function rasterizeMask(regions, width, height) {
     if (!isMask(region)) continue;
     if (!Number.isInteger(region.classId) || region.classId < 1 || region.classId > 65535) throw new Error('ID lớp không hợp lệ.');
     layer.fill(0);
-    if (region.baseShape) {
+    if (region.baseShape?.type === 'rle') {
+      forEachRasterRun(region.baseShape, (x, y, runWidth, runHeight) => {
+        const left = Math.max(0, Math.ceil(x - 0.5)), right = Math.min(width, Math.ceil(x + runWidth - 0.5));
+        const top = Math.max(0, Math.ceil(y - 0.5)), bottom = Math.min(height, Math.ceil(y + runHeight - 0.5));
+        if (left >= right) return;
+        for (let row = top; row < bottom; row++) layer.fill(1, row * width + left, row * width + right);
+      });
+    } else if (region.baseShape) {
       const { type, box } = region.baseShape;
       const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
       const left = Math.max(0, Math.floor(box.x)), right = Math.min(width, Math.ceil(box.x + box.width));
@@ -140,7 +149,7 @@ export async function encodeMaskPng(pixels, width, height) {
   return encodePng(raw, width, height, 16, 0);
 }
 
-const previewColor = (entry, id) => {
+export const previewColor = (entry, id) => {
   const hex = /^#([0-9a-f]{6})$/i.exec(entry?.color || '');
   if (hex) return [0, 2, 4].map((offset) => parseInt(hex[1].slice(offset, offset + 2), 16));
   // Matches the HSL palette used by segmentationValidation for later classes.

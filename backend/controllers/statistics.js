@@ -2,11 +2,47 @@ const express = require('express');
 const Evaluation = require('../models/Evaluation'); 
 const Image = require('../models/Image'); 
 const Project = require('../models/Project');
+const Segmentation = require('../models/Segmentation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const { getImageDisplayName } = require('../utils/imageFile');
+const { reviewFor } = require('../utils/segmentationReview');
 const { getImagePartMap, getProjectPermissionEntry, normalizeRole } = require('../utils/projectAccess');
 const router = express.Router();
+
+router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
+  try {
+    const projects = await Project.find().select('_id name').sort({ createdAt: -1 }).lean();
+    const projectId = { $in: projects.map(({ _id }) => _id) };
+    const [images, groups] = await Promise.all([
+      Image.aggregate([
+        { $match: { projectId, deletionPending: { $ne: true } } },
+        { $project: { projectId: 1, 'segmentationReview.status': 1, 'segmentationReview.snapshot': 1 } }
+      ]),
+      Segmentation.aggregate([
+        { $match: { projectId } },
+        { $group: { _id: '$imageId', annotations: { $push: { _id: '$_id', revision: '$revision' } } } }
+      ])
+    ]);
+    const byImage = new Map(groups.map(({ _id, annotations }) => [String(_id), annotations]));
+    const projectStatistics = projects.map((project) => ({
+      ...project, totalImages: 0,
+      counts: { unlabeled: 0, pending: 0, approved: 0, changes_requested: 0 }
+    }));
+    const byProject = new Map(projectStatistics.map((project) => [String(project._id), project]));
+    for (const image of images) {
+      const project = byProject.get(String(image.projectId));
+      const { status } = reviewFor(image.segmentationReview, byImage.get(String(image._id)) || []);
+      project.totalImages++;
+      project.counts[status]++;
+    }
+    res.json({ projectStatistics });
+  } catch (error) {
+    console.error('Lỗi lấy thống kê Segmentation:', error);
+    res.status(500).json({ message: 'Không thể tải thống kê Segmentation.' });
+  }
+});
+
 router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
     const totalEvaluated = (await Evaluation.distinct('imageId')).length;

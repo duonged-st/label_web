@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Loader2, RotateCcw } from 'lucide-react';
 
-export default function SavedSegmentationPreview({ annotation, imageUrl, dirty }) {
+export default function SavedSegmentationPreview({ annotation, imageUrl, dirty, consensus }) {
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -21,24 +21,28 @@ export default function SavedSegmentationPreview({ annotation, imageUrl, dirty }
       instance.terminate();
     };
     instance.onerror = () => {
-      if (!cancelled) setError('Không tạo được ảnh xem trước. Annotation vẫn đã lưu; hãy thử lại.');
+      if (!cancelled) setError('Không tạo được ảnh xem trước. Hãy thử lại.');
       instance.terminate();
     };
-    instance.postMessage({ mode: 'saved-preview', regions: annotation.regions, width: annotation.width, height: annotation.height, classes: annotation.classes });
+    instance.postMessage({
+      mode: 'saved-preview', regions: annotation.regions, width: annotation.width,
+      height: annotation.height, classes: annotation.classes, consensus
+    });
     return () => {
       cancelled = true;
       instance.terminate();
       urls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [annotation, imageUrl, attempt]);
+  }, [annotation, imageUrl, attempt, consensus]);
 
-  return <section aria-label="Xem trước sau khi lưu" data-testid="saved-segmentation-preview" data-image-id={annotation?.imageId || ''} data-revision={annotation?.revision || 0} className="border-t border-gray-200 bg-white p-4">
+  const title = consensus ? 'Xem trước PNG sẽ xuất' : 'Xem trước sau khi lưu';
+  return <section aria-label={title} data-testid={consensus ? 'review-export-preview' : 'saved-segmentation-preview'} data-image-id={annotation?.imageId || ''} data-revision={annotation?.revision || 0} className="border-t border-gray-200 bg-white p-4">
     <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
       <div>
-        <h2 className="font-semibold text-gray-800">Xem trước sau khi lưu</h2>
-        <p className="mt-1 text-xs text-gray-500">{annotation ? `${annotation.filename} · Phiên bản ${annotation.revision} · ${annotation.width} × ${annotation.height} px` : 'Nhấn Lưu nhãn để xem ảnh gốc, ảnh chồng mask và mask riêng tại đây.'}</p>
+        <h2 className="font-semibold text-gray-800">{title}</h2>
+        <p className="mt-1 text-xs text-gray-500">{annotation ? `${annotation.filename} · ${consensus ? `${consensus.length} người gán được chọn` : `Phiên bản ${annotation.revision}`} · ${annotation.width} × ${annotation.height} px` : 'Nhấn Lưu nhãn để xem ảnh gốc, ảnh chồng mask và mask riêng tại đây.'}</p>
       </div>
-      {annotation && <span className="rounded bg-green-50 px-2 py-1 text-xs text-green-700 border border-green-200">Bản đã lưu trên máy chủ</span>}
+      {annotation && !consensus && <span className="rounded bg-green-50 px-2 py-1 text-xs text-green-700 border border-green-200">Bản đã lưu trên máy chủ</span>}
     </div>
     {annotation && dirty && <p data-testid="saved-preview-draft-notice" className="mb-3 rounded bg-amber-50 border border-amber-200 p-2 text-xs text-amber-800">Bạn có thay đổi chưa lưu. Ba ảnh dưới đây vẫn là bản đã lưu gần nhất; nhấn Lưu để cập nhật.</p>}
     {error && <div className="mb-3 flex items-center justify-between gap-2 rounded bg-red-50 border border-red-200 p-2 text-xs text-red-700"><span>{error}</span><button onClick={() => { setPreview(null); setError(''); setAttempt((value) => value + 1); }} className="inline-flex items-center gap-1 underline shrink-0"><RotateCcw size={13} />Thử lại preview</button></div>}
@@ -63,7 +67,6 @@ export default function SavedSegmentationPreview({ annotation, imageUrl, dirty }
         </div>
       </figure>
     </div>}
-    {annotation && preview?.empty && <p className="mt-3 text-xs text-gray-500">Bản đã lưu chưa có pixel mask. Ảnh có mask sẽ giống ảnh gốc, còn ô mask riêng sẽ đen. ROI cần được chuyển thành mask để xuất hiện ở đây.</p>}
-    {annotation && <p className="mt-3 text-xs text-gray-500">Màu mask theo nhãn của dataset. ROI chưa chuyển thành mask không nằm trong preview. Ba ảnh được căn theo cùng kích thước ảnh gốc.</p>}
+    {annotation && preview?.empty && <p className="mt-3 text-xs text-gray-500">{consensus ? 'PNG sẽ toàn nền vì chưa có pixel nhãn nào đạt đa số.' : 'Bản đã lưu chưa có pixel mask. Ảnh có mask sẽ giống ảnh gốc, còn ô mask riêng sẽ đen. ROI cần được chuyển thành mask để xuất hiện ở đây.'}</p>}
   </section>;
 }

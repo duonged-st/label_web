@@ -1,0 +1,13 @@
+Model architecture copied from bowang-lab/MedSAM, commit
+d71e8a1a99ad751840a22a7fa3ecfb4166fb1488.
+https://github.com/bowang-lab/MedSAM
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+Distributed under the Apache License 2.0 in LICENSE.
+build_sam.py and __init__.py have been adapted for this application's
+local checkpoint loading and inference-only imports.
+
+The preprocessing and box-prompt decoder in ../medsam_model.py are adapted
+from MedSAM_Inference.py by Jun Ma and the MedSAM contributors at this commit.
+Model weights are distributed separately by the authors.
+https://zenodo.org/records/10689643

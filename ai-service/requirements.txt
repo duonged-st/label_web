@@ -2,21 +2,13 @@ Flask>=2.0
 minio>=7.0.0
 requests>=2.28.0
 Pillow>=9.0.0
+numpy>=1.26,<2
+scikit-image==0.24.0
+protobuf>=4.25.8,<5
 
-# numpy: TF 2.17 yêu cầu numpy<2.0.0 — pin cứng để tránh conflict
-numpy>=1.23.5,<2.0.0
-
-# Shared by ONNX Runtime and the TensorFlow 2.17 installation in the base image.
-# Keep TF's protobuf upper bound when pip resolves newer ONNX dependencies.
-protobuf>=4.25.8,<5.0.0
-
-# ONNX Runtime CPU
-onnxruntime>=1.18.0
-
-# Docker installs these from requirements-cpu.txt first and constrains their
-# versions for this install, preventing a switch to CUDA packages from PyPI.
-torch>=2.1.0
-torchvision>=0.16.0
-
-# YOLO
+# The base image supplies PyTorch and its CUDA 12 / cuDNN 9 runtime.
+torch==2.6.0
+torchvision==0.21.0
+tensorflow==2.18.1
+onnxruntime-gpu==1.20.2
 ultralytics>=8.0.0

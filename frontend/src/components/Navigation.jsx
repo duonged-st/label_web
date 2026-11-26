@@ -1,11 +1,12 @@
 import { Link, useLocation, useNavigate } from 'react-router-dom'; 
-import { LayoutDashboard, Images, Users, Tag, LogOut, BarChart3, Menu, X, Tags, Folders, BrainCircuit } from 'lucide-react';
+import { LayoutDashboard, Images, Users, Tag, LogOut, BarChart3, Menu, X, Tags, Folders, BrainCircuit, ScanSearch } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 const menuItems = [
   { icon: LayoutDashboard, label: 'Upload ảnh', path: '/dashboard', adminOnly: true },
   { icon: Images, label: 'Quản lý ảnh', path: '/image-management' },
   { icon: Tag, label: 'Gán nhãn', path: '/labeling' },
+  { icon: ScanSearch, label: 'Duyệt Segmentation', path: '/segmentation-review', adminOnly: true },
   { icon: Tags, label: 'Quản lý nhãn', path: '/label-management', adminOnly: true },
   { icon: Folders, label: 'Quản lý dự án', path: '/project-management', adminOnly: true },
   { icon: BrainCircuit, label: 'Quản lý model', path: '/model-management', adminOnly: true },

@@ -11,6 +11,7 @@ import Labeling from './pages/Labeling';
 import Statistics from './pages/Statistics';
 import UserLabelingDetail from './pages/UserLabelingDetail';
 import ModelManagement from './pages/ModelManagement';
+import SegmentationReview from './pages/SegmentationReview';
 function App() {
   return (
     <Router>
@@ -57,6 +58,11 @@ function App() {
         <Route path="/model-management" element={
           <ProtectedRoutes adminOnly = {true} >
             <ModelManagement />
+          </ProtectedRoutes>
+        } />
+        <Route path="/segmentation-review" element={
+          <ProtectedRoutes adminOnly = {true} >
+            <SegmentationReview />
           </ProtectedRoutes>
         } />
         <Route path="/user-labeling-detail/:userId" element={

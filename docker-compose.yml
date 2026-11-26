@@ -27,6 +27,13 @@ services:
       - backend   
   ai-service:
     build: ./ai-service
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     env_file:
       - ./backend/.env
     depends_on:
@@ -37,6 +44,9 @@ services:
       MINIO_ACCESS_KEY: admin
       MINIO_SECRET_KEY: admin123
       MINIO_BUCKET: aimodels
+      MEDSAM_CHECKPOINT: /models/medsam_vit_b.pth
+    volumes:
+      - ./ai-service/models:/models:ro
 
   minio:
     image: minio/minio

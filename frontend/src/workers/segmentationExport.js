@@ -1,8 +1,11 @@
 import { encodeMaskPng, encodeMaskPreviewPng, encodeMaskOverlayPng, rasterizeMask } from '../utils/segmentation';
+import { consensusMaskFullRes } from '../utils/consensus';
 
 self.onmessage = async ({ data }) => {
   try {
-    const pixels = rasterizeMask(data.regions, data.width, data.height);
+    const pixels = data.consensus
+      ? consensusMaskFullRes(data.consensus, data.width, data.height)
+      : rasterizeMask(data.regions, data.width, data.height);
     const empty = !pixels.some((value) => value !== 0);
     if (data.mode === 'saved-preview') {
       const maskBlob = await encodeMaskPreviewPng(pixels, data.width, data.height, data.classes || []);

@@ -1,10 +1,11 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { MousePointer2, Pentagon, Paintbrush, Eraser, Circle, BoxSelect, Hand, ZoomIn, ZoomOut, Maximize, Undo2, Redo2, Check, X } from 'lucide-react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { MousePointer2, Pentagon, Paintbrush, Eraser, Circle, BoxSelect, Hand, ZoomIn, ZoomOut, Maximize, Undo2, Redo2, Check, X, ScanLine } from 'lucide-react';
 import { boxFrom, clamp, isMask, pathFor, regionPoints, translateRegion, viewportToImage, zoomAt } from '../utils/segmentation';
+import { forEachRasterRun } from '../utils/rasterMask';
 
 const tools = [
   ['select', 'Chọn / sửa', MousePointer2], ['polygon', 'Polygon', Pentagon], ['brush', 'Brush', Paintbrush],
-  ['eraser', 'Eraser', Eraser], ['ellipse', 'Ellipse ROI', Circle], ['box', 'Box ROI', BoxSelect], ['pan', 'Pan', Hand]
+  ['eraser', 'Eraser', Eraser], ['sam', 'SAM', ScanLine], ['ellipse', 'Ellipse ROI', Circle], ['box', 'Box ROI', BoxSelect], ['pan', 'Pan', Hand]
 ];
 
 function Stroke({ stroke, color }) {
@@ -13,13 +14,24 @@ function Stroke({ stroke, color }) {
     : <path d={pathFor(stroke.points)} fill="none" stroke={color} strokeWidth={stroke.size} strokeLinecap="round" strokeLinejoin="round" />;
 }
 
+function RasterShape({ shape, color }) {
+  const { box, runs } = shape;
+  const d = useMemo(() => {
+    const rows = [];
+    forEachRasterRun({ box, runs }, (x, y, width) => rows.push(`M${x} ${y}h${width}v1h-${width}z`));
+    return rows.join('');
+  }, [box, runs]);
+  return <path d={d} fill={color} />;
+}
+
 function RegionShape({ region, color, opacity, width, height, scale, selected }) {
   let shape = region.type === 'polygon'
     ? <polygon points={region.points.map((point) => `${point.x},${point.y}`).join(' ')} fill={color} fillRule="evenodd" />
     : null;
   if (region.baseShape) {
     const box = region.baseShape.box;
-    shape = region.baseShape.type === 'box'
+    shape = region.baseShape.type === 'rle' ? <RasterShape shape={region.baseShape} color={color} />
+      : region.baseShape.type === 'box'
       ? <rect {...box} fill={color} />
       : <ellipse cx={box.x + box.width / 2} cy={box.y + box.height / 2} rx={box.width / 2} ry={box.height / 2} fill={color} />;
   }
@@ -28,7 +40,13 @@ function RegionShape({ region, color, opacity, width, height, scale, selected })
     if (stroke.mode === 'paint') shape = <>{shape}<Stroke stroke={stroke} color={color} /></>;
     else {
       const id = `seg-erase-${region.id}-${index}`;
-      masks.push(<mask key={id} id={id} x="0" y="0" width={width} height={height} maskUnits="userSpaceOnUse" style={{ maskType: 'luminance' }}><rect width={width} height={height} fill="white" /><Stroke stroke={stroke} color="black" /></mask>);
+      // Subtract stroke alpha rather than its color: forced dark mode recolors SVG fills.
+      const filterId = `${id}-alpha`;
+      masks.push(<filter key={filterId} id={filterId} x="0" y="0" width={width} height={height} filterUnits="userSpaceOnUse">
+        <feFlood floodColor="white" floodOpacity="1" result="opaque" />
+        <feComposite in="opaque" in2="SourceGraphic" operator="out" />
+      </filter>);
+      masks.push(<mask key={id} id={id} x="0" y="0" width={width} height={height} maskUnits="userSpaceOnUse" style={{ maskType: 'alpha' }}><g filter={`url(#${filterId})`}><Stroke stroke={stroke} color="white" /></g></mask>);
       shape = <g mask={`url(#${id})`}>{shape}</g>;
     }
   }
@@ -43,7 +61,7 @@ function RegionShape({ region, color, opacity, width, height, scale, selected })
   </g>;
 }
 
-const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, width, height, regions, classes, activeClassId, selectedId, onSelect, onChange, onUndo, onRedo, canUndo, canRedo, opacity, masksVisible, brushSize, onStatus, disabled }, ref) {
+const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, width, height, regions, classes, activeClassId, selectedId, onSelect, onChange, onUndo, onRedo, canUndo, canRedo, opacity, masksVisible, brushSize, onStatus, disabled, sam, onSamBox, onCancelSam }, ref) {
   const viewport = useRef(null);
   const interaction = useRef(null);
   const viewRef = useRef({ x: 0, y: 0, scale: 1 });
@@ -122,7 +140,11 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
     else if (action.kind === 'resize') next = { ...action.region, box: boxFrom(action.anchor, point) };
     else {
       const bounds = regionPoints(action.region).reduce((box, value) => ({ left: Math.min(box.left, value.x), right: Math.max(box.right, value.x), top: Math.min(box.top, value.y), bottom: Math.max(box.bottom, value.y) }), { left: width, right: 0, top: height, bottom: 0 });
-      next = translateRegion(action.region, clamp(point.x - action.start.x, -bounds.left, width - bounds.right), clamp(point.y - action.start.y, -bounds.top, height - bounds.bottom));
+      const dx = point.x - action.start.x, dy = point.y - action.start.y;
+      next = action.region.baseShape?.type === 'rle'
+        ? translateRegion(action.region, clamp(Math.round(dx), Math.ceil(-bounds.left), Math.floor(width - bounds.right)),
+          clamp(Math.round(dy), Math.ceil(-bounds.top), Math.floor(height - bounds.bottom)))
+        : translateRegion(action.region, clamp(dx, -bounds.left, width - bounds.right), clamp(dy, -bounds.top, height - bounds.bottom));
     }
     action.next = action.isNew ? [...regions, next] : regions.map((region) => region.id === next.id ? next : region);
     setPreview(action.next);
@@ -137,6 +159,7 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
       return;
     }
     const raw = localPoint(event, false);
+    if (sam) return;
     if (raw.x < 0 || raw.x > width || raw.y < 0 || raw.y > height) return;
     const point = localPoint(event);
     if (tool === 'polygon') {
@@ -163,17 +186,26 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
       }
       interaction.current = { kind, region, start: point, vertex: Number(vertex), anchor };
     } else if (tool === 'eraser' || tool === 'brush') {
-      if (tool === 'eraser' && (!selected || !isMask(selected))) { onStatus('Chọn một vùng Polygon hoặc Brush trước khi tẩy.'); return; }
+      let eraseTarget;
+      if (tool === 'eraser') {
+        if (!masksVisible) { onStatus('Bật Hiển thị mask trước khi tẩy.'); return; }
+        const visibleMasks = regions.filter((region) => region.visible && isMask(region));
+        const hitId = event.target.closest('[data-region-id]')?.dataset.regionId;
+        eraseTarget = visibleMasks.find((region) => region.id === selectedId)
+          || visibleMasks.find((region) => region.id === hitId)
+          || (visibleMasks.length === 1 ? visibleMasks[0] : null);
+        if (!eraseTarget) { onStatus('Bấm lên mask cần tẩy hoặc chọn vùng trong danh sách bên phải.'); return; }
+      }
       if (tool === 'brush' && !activeClassId) { onStatus('Chọn nhãn trước khi vẽ.'); return; }
-      const existing = tool === 'eraser' ? selected : selected?.type === 'brush' && selected.classId === activeClassId ? selected : null;
+      const existing = tool === 'eraser' ? eraseTarget : selected?.type === 'brush' && selected.classId === activeClassId ? selected : null;
       const region = existing || { id: crypto.randomUUID(), type: 'brush', classId: activeClassId, visible: true, strokes: [] };
       interaction.current = { kind: 'stroke', region, isNew: !existing, stroke: { mode: tool === 'eraser' ? 'erase' : 'paint', size: brushSize, points: [point] } };
       onSelect(region.id);
     } else {
-      if (!activeClassId) { onStatus('Chọn nhãn trước khi vẽ ROI.'); return; }
-      const region = { id: crypto.randomUUID(), type: tool, classId: activeClassId, visible: true };
-      interaction.current = { kind: 'roi', region, isNew: true, start: point };
-      onSelect(region.id);
+      if (!activeClassId) { onStatus('Chọn nhãn trước khi vẽ Box hoặc ROI.'); return; }
+      const region = { id: crypto.randomUUID(), type: tool === 'sam' ? 'box' : tool, classId: activeClassId, visible: true };
+      interaction.current = { kind: 'roi', sam: tool === 'sam', region, isNew: true, start: point };
+      if (tool !== 'sam') onSelect(region.id);
     }
     event.currentTarget.setPointerCapture(event.pointerId);
     event.preventDefault();
@@ -192,7 +224,10 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
     if (action.kind !== 'pan') {
       applyInteraction(localPoint(event));
       const target = action.next?.find((region) => region.id === action.region.id);
-      if (action.next && (!target.box || (target.box.width >= 0.01 && target.box.height >= 0.01))) onChange(action.next);
+      if (action.sam) {
+        interaction.current = null;
+        if (target?.box) onSamBox(target.box);
+      } else if (action.next && (!target.box || (target.box.width >= 0.01 && target.box.height >= 0.01))) onChange(action.next);
     }
     interaction.current = null;
     setPreview(null);
@@ -204,7 +239,8 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
   };
   const keyDown = (event) => {
     if (event.target.closest('input,select,textarea')) return;
-    if (event.key === 'Escape') { clearDraft(); return; }
+    if (event.key === 'Escape') { clearDraft(); if (sam) onCancelSam(); return; }
+    if (sam) return;
     if (event.key === 'Enter' && polygonRef.current.length) { event.preventDefault(); finishPolygon(); }
     if ((event.ctrlKey || event.metaKey) && ['z', 'y'].includes(event.key.toLowerCase())) {
       event.preventDefault(); clearDraft();
@@ -216,23 +252,27 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({ imageUrl, wi
 
   return <main className="min-w-0 min-h-0 flex flex-col bg-gray-100 border-r border-gray-200">
     <div className="flex flex-wrap gap-1 bg-white border-b border-gray-200 p-2">
-      {tools.map(([id, label, icon]) => { const Icon = icon; return <button key={id} title={label} aria-label={label} aria-pressed={tool === id} disabled={disabled} onClick={() => { clearDraft(); setTool(id); }} className={`px-2 py-2 rounded text-xs flex items-center gap-1 disabled:opacity-40 ${tool === id ? 'bg-blue-100 text-blue-700' : 'text-gray-600 hover:bg-gray-100'}`}><Icon size={16} /><span className="hidden 2xl:inline">{label}</span></button>; })}
+      {tools.map(([id, label, icon]) => { const Icon = icon; return <button key={id} title={label} aria-label={label} aria-pressed={!sam && tool === id} disabled={disabled || Boolean(sam)} onClick={() => { clearDraft(); setTool(id); }} className={`px-2 py-2 rounded text-xs flex items-center gap-1 disabled:opacity-40 ${!sam && tool === id ? 'bg-blue-100 text-blue-700' : 'text-gray-600 hover:bg-gray-100'}`}><Icon size={16} /><span className={id === 'sam' ? '' : 'hidden 2xl:inline'}>{label}</span></button>; })}
       <span className="border-l mx-1" />
-      <button title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác" disabled={!canUndo || disabled} onClick={() => { clearDraft(); onUndo(); }} className="p-2 hover:bg-gray-100 rounded disabled:opacity-30"><Undo2 size={17} /></button>
-      <button title="Khôi phục (Ctrl+Y)" aria-label="Khôi phục" disabled={!canRedo || disabled} onClick={() => { clearDraft(); onRedo(); }} className="p-2 hover:bg-gray-100 rounded disabled:opacity-30"><Redo2 size={17} /></button>
+      <button title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác" disabled={!canUndo || disabled || Boolean(sam)} onClick={() => { clearDraft(); onUndo(); }} className="p-2 hover:bg-gray-100 rounded disabled:opacity-30"><Undo2 size={17} /></button>
+      <button title="Khôi phục (Ctrl+Y)" aria-label="Khôi phục" disabled={!canRedo || disabled || Boolean(sam)} onClick={() => { clearDraft(); onRedo(); }} className="p-2 hover:bg-gray-100 rounded disabled:opacity-30"><Redo2 size={17} /></button>
       {polygon.length > 0 && <><button onClick={finishPolygon} className="px-2 text-xs text-blue-700 flex items-center gap-1"><Check size={15} />Đóng Polygon ({polygon.length})</button><button onClick={clearDraft} title="Hủy nét đang vẽ" className="p-2"><X size={16} /></button></>}
     </div>
-    <div ref={viewport} tabIndex={0} aria-label="Canvas gán nhãn vùng" data-testid="segmentation-viewport" className="relative flex-1 min-h-[360px] overflow-hidden outline-none touch-none" style={{ cursor: tool === 'pan' ? 'grab' : tool === 'select' ? 'default' : 'crosshair' }} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={clearDraft} onPointerLeave={() => setCursor(null)} onDoubleClick={() => { if (tool === 'polygon' && polygonRef.current.length >= 3) finishPolygon(); }} onKeyDown={keyDown} onContextMenu={(event) => event.preventDefault()}>
+    <div ref={viewport} tabIndex={0} aria-label="Canvas gán nhãn vùng" data-testid="segmentation-viewport" className="relative flex-1 min-h-[360px] overflow-hidden outline-none touch-none" style={{ cursor: sam ? 'crosshair' : tool === 'pan' ? 'grab' : tool === 'select' ? 'default' : 'crosshair' }} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={clearDraft} onPointerLeave={() => setCursor(null)} onDoubleClick={() => { if (!sam && tool === 'polygon' && polygonRef.current.length >= 3) finishPolygon(); }} onKeyDown={keyDown} onContextMenu={(event) => event.preventDefault()}>
       <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ position: 'absolute', left: view.x, top: view.y, width: width * view.scale, height: height * view.scale, overflow: 'hidden' }} aria-label="Ảnh gốc và annotation">
         <image href={imageUrl} width={width} height={height} preserveAspectRatio="none" pointerEvents="none" />
         {shown.filter((region) => region.visible && (!isMask(region) || masksVisible)).map((region) => <RegionShape key={region.id} region={region} color={colorFor(region.classId)} opacity={opacity} width={width} height={height} scale={view.scale} selected={selectedId === region.id} />)}
-        {tool === 'select' && selected?.visible && (!isMask(selected) || masksVisible) && <g data-region-id={selected.id}>{handlePoints.map((point, index) => <circle key={index} cx={point.x} cy={point.y} r={5 / view.scale} fill="white" stroke={colorFor(selected.classId)} strokeWidth={2 / view.scale} data-vertex={selected.type === 'polygon' ? index : undefined} data-corner={selected.box ? index : undefined} style={{ cursor: 'move' }} />)}</g>}
+        {sam && <g pointerEvents="none">
+          <rect {...sam.box} fill="none" stroke={colorFor(sam.classId)} strokeWidth={2 / view.scale} strokeDasharray="7 5" />
+          {sam.region && <RegionShape region={sam.region} color={colorFor(sam.classId)} opacity={opacity} width={width} height={height} scale={view.scale} selected={false} />}
+        </g>}
+        {!sam && tool === 'select' && selected?.visible && (!isMask(selected) || masksVisible) && <g data-region-id={selected.id}>{handlePoints.map((point, index) => <circle key={index} cx={point.x} cy={point.y} r={5 / view.scale} fill="white" stroke={colorFor(selected.classId)} strokeWidth={2 / view.scale} data-vertex={selected.type === 'polygon' ? index : undefined} data-corner={selected.box ? index : undefined} style={{ cursor: 'move' }} />)}</g>}
         {polygon.length > 0 && <g pointerEvents="none"><polyline points={polygon.map((point) => `${point.x},${point.y}`).join(' ')} fill="none" stroke={colorFor(activeClassId)} strokeWidth={2 / view.scale} />{polygon.map((point, index) => <circle key={index} cx={point.x} cy={point.y} r={(index ? 3 : 6) / view.scale} fill={colorFor(activeClassId)} />)}</g>}
-        {cursor && ['brush', 'eraser'].includes(tool) && <circle cx={cursor.x} cy={cursor.y} r={brushSize / 2} fill="none" stroke={tool === 'eraser' ? 'white' : colorFor(activeClassId)} strokeWidth={1.5 / view.scale} pointerEvents="none" />}
+        {!sam && cursor && ['brush', 'eraser'].includes(tool) && <circle cx={cursor.x} cy={cursor.y} r={brushSize / 2} fill="none" stroke={tool === 'eraser' ? 'white' : colorFor(activeClassId)} strokeWidth={1.5 / view.scale} pointerEvents="none" />}
       </svg>
     </div>
     <div className="flex items-center justify-between gap-2 border-t border-gray-200 bg-white px-3 py-2 text-xs text-gray-600">
-      <span>{width} × {height} px · {tool === 'polygon' ? 'Click thêm điểm · Enter đóng · Esc hủy' : tool === 'select' ? 'Kéo vùng / điểm để sửa' : 'Cuộn để zoom · Alt+kéo để pan'}</span>
+      <span>{width} × {height} px · {sam ? 'Xem mask đề xuất · Esc hủy · Alt+kéo để pan' : tool === 'sam' ? 'Kéo Box quanh đối tượng để tạo mask MedSAM' : tool === 'polygon' ? 'Click thêm điểm · Enter đóng · Esc hủy' : tool === 'select' ? 'Kéo vùng / điểm để sửa' : tool === 'eraser' ? 'Tẩy vùng đang chọn · Chưa chọn vùng: bấm lên mask cần tẩy' : 'Cuộn để zoom · Alt+kéo để pan'}</span>
       <div className="flex items-center gap-2"><button aria-label="Thu nhỏ" title="Thu nhỏ" onClick={() => zoom(1 / 1.25)}><ZoomOut size={16} /></button><span className="w-12 text-center">{Math.round(view.scale * 100)}%</span><button aria-label="Phóng to" title="Phóng to" onClick={() => zoom(1.25)}><ZoomIn size={16} /></button><button aria-label="Vừa khung" title="Vừa khung" onClick={fit}><Maximize size={16} /></button></div>
     </div>
   </main>;

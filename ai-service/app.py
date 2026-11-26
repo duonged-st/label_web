@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 from flask import Flask, jsonify, request
-from PIL import Image
+from PIL import Image, ImageOps
 try:
     import tensorflow as tf  
     gpus = tf.config.list_physical_devices('GPU')
@@ -77,6 +77,10 @@ MODEL_IDLE_SECONDS = 30 * 60
 CLEANUP_INTERVAL_SECONDS = 60
 active_models: Dict[str, Dict[str, Any]] = {}
 models_lock = threading.RLock()
+MEDSAM_KEY = "builtin:medsam"
+MEDSAM_CHECKPOINT = os.getenv("MEDSAM_CHECKPOINT", "/models/medsam_vit_b.pth")
+medsam_gate = threading.BoundedSemaphore(1)
+medsam_state = {"status": "loading", "error": None}
 MINIO_ENDPOINT  = os.getenv("MINIO_ENDPOINT",  "minio")
 MINIO_PORT      = int(os.getenv("MINIO_PORT",  "9000"))
 MINIO_ACCESS_KEY= os.getenv("MINIO_ACCESS_KEY","admin")
@@ -134,7 +138,7 @@ class ModelWrapper:
             )
         raise RuntimeError(f"Backend '{self.backend}' chưa được hỗ trợ.")
     def _predict_yolo(self, pil_image: Image.Image) -> List[Dict]:
-        results = self.model_obj(pil_image, verbose=False)
+        results = self.model_obj(pil_image, device=0, verbose=False)
         predictions: List[Dict] = []
         for result in results:
             if hasattr(result, "probs") and result.probs is not None:
@@ -226,7 +230,7 @@ class ModelWrapper:
         mean = np.array(self.IMAGENET_MEAN, dtype=np.float32)
         std  = np.array(self.IMAGENET_STD,  dtype=np.float32)
         arr  = (arr - mean) / std
-        tensor = torch.tensor(arr.transpose(2, 0, 1)).unsqueeze(0)
+        tensor = torch.as_tensor(arr.transpose(2, 0, 1), device="cuda:0").unsqueeze(0)
         with torch.no_grad():
             out = model(tensor)
         if isinstance(out, (tuple, list)):
@@ -322,7 +326,7 @@ def _load_torch(path: str) -> ModelWrapper:
     
     # Thử nạp dưới dạng TorchScript trước
     try:
-        model = torch.jit.load(path, map_location="cpu")
+        model = torch.jit.load(path, map_location="cuda:0")
         app.logger.info(f"[TorchScript] Nạp thành công: {type(model).__name__}")
         return ModelWrapper("torch", model)
     except Exception:
@@ -337,14 +341,14 @@ def _load_torch(path: str) -> ModelWrapper:
             "Hãy export model sang định dạng .onnx (khuyên dùng) hoặc save bằng TorchScript (torch.jit.save)."
         )
     app.logger.info(f"[Torch] Nạp thành công: {type(obj).__name__}")
-    return ModelWrapper("torch", obj)
+    return ModelWrapper("torch", obj.to("cuda:0"))
 
 
 def _load_keras(path: str) -> ModelWrapper:
     if not TF_AVAILABLE or tf is None:
         raise RuntimeError(
             "TensorFlow chưa khả dụng. "
-            "Đảm bảo dùng base image tensorflow/tensorflow:* và cài đúng requirements."
+            "Kiểm tra bản TensorFlow và thư viện CUDA trong image ai-service."
         )
     
     custom_objects = {}
@@ -493,6 +497,8 @@ def prune_expired_models() -> List[str]:
     with models_lock:
         for path, entry in list(active_models.items()):
             try:
+                if entry.get("pinned"):
+                    continue
                 idle = (now - float(entry.get("last_used", 0))) >= MODEL_IDLE_SECONDS
                 if int(entry.get("user_count", 0)) <= 0 or idle:
                     _release(entry)
@@ -544,6 +550,8 @@ def unload_model(minio_path: str) -> bool:
         e = active_models.get(minio_path)
         if e is None:
             return False
+        if e.get("pinned"):
+            return False
         e["user_count"] = int(e.get("user_count", 0)) - 1
         e["last_used"]  = now_ts()
         if e["user_count"] <= 0:
@@ -588,7 +596,7 @@ def load_model_api():
             msg = str(exc)
             if msg == "MAX_SLOTS_REACHED":
                 return jsonify({
-                    "message": "Đã đầy 3 slot model trong RAM. Vui lòng unload model khác trước.",
+                    "message": "Đã nạp đủ 3 model. Vui lòng unload model khác trước.",
                     "max_slots": MAX_SLOTS,
                     "active_models": list(active_models.keys()),
                 }), 429
@@ -622,6 +630,8 @@ def unload_model_api():
         with models_lock:
             if active_models.get(minio_path) is None:
                 return jsonify({"message": "Model chưa được load"}), 404
+            if active_models[minio_path].get("pinned"):
+                return jsonify({"message": "MedSAM là model mặc định được giữ sẵn trên GPU."}), 409
 
         unload_model(minio_path)
         return jsonify({
@@ -660,6 +670,8 @@ def predict_api():
             wrapper: ModelWrapper = entry["model_object"]
 
         pil_image   = _fetch_image(image_key)
+        if wrapper.backend == "medsam":
+            return jsonify({"message": "MedSAM cần tọa độ Box qua API /segment."}), 400
         predictions = wrapper.predict(pil_image, class_names=class_names)
 
         return jsonify({
@@ -675,6 +687,61 @@ def predict_api():
         return jsonify({"message": str(exc)}), 500
 
 
+def preload_medsam():
+    try:
+        from medsam_model import MedSAM
+        wrapper = ModelWrapper("medsam", MedSAM(MEDSAM_CHECKPOINT))
+        with models_lock:
+            active_models[MEDSAM_KEY] = {
+                "model_object": wrapper, "user_count": 1, "last_used": now_ts(), "pinned": True
+            }
+            medsam_state.update(status="ready", error=None, device=str(wrapper.model_obj.device))
+        app.logger.info("[MedSAM] Model mặc định đã được nạp.")
+    except Exception:
+        app.logger.exception("[MedSAM] Không nạp được trọng số.")
+        with models_lock:
+            medsam_state.update(status="error", error="Không nạp được trọng số MedSAM. Kiểm tra log ai-service.")
+
+
+@app.route("/segment", methods=["POST"])
+def segment_api():
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"message": "Dữ liệu SAM không hợp lệ."}), 400
+    image_key = payload.get("image_key")
+    box = payload.get("box")
+    width, height = payload.get("width"), payload.get("height")
+    if not isinstance(image_key, str) or not image_key or not isinstance(box, dict):
+        return jsonify({"message": "Thiếu ảnh hoặc Box cho SAM."}), 400
+    values = [width, height, *(box.get(key) for key in ("x", "y", "width", "height"))]
+    if not all(type(value) is int for value in values):
+        return jsonify({"message": "Tọa độ SAM cần theo pixel ảnh gốc."}), 400
+    if (width < 1 or height < 1 or width > 32768 or height > 32768 or width * height > 32 * 1024 * 1024
+            or box["x"] < 0 or box["y"] < 0 or min(box["width"], box["height"]) < 1
+            or box["x"] + box["width"] > width or box["y"] + box["height"] > height):
+        return jsonify({"message": "Box SAM nằm ngoài ảnh hoặc ảnh vượt 32 Mi pixel."}), 400
+    with models_lock:
+        entry = active_models.get(MEDSAM_KEY)
+        if entry is None:
+            return jsonify({"message": medsam_state["error"] or "MedSAM đang nạp. Hãy thử lại sau."}), 503
+        entry["last_used"] = now_ts()
+        model = entry["model_object"].model_obj
+    if not medsam_gate.acquire(blocking=False):
+        return jsonify({"message": "MedSAM đang xử lý ảnh khác. Hãy thử lại sau."}), 429
+    try:
+        image = ImageOps.exif_transpose(_fetch_image(image_key))
+        if image.size != (width, height):
+            return jsonify({"message": "Kích thước ảnh không khớp với ảnh đang mở."}), 409
+        return jsonify(model.predict(image, box))
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 422
+    except Exception:
+        app.logger.exception("[MedSAM] Inference thất bại.")
+        return jsonify({"message": "Không tạo được mask MedSAM. Hãy thử lại."}), 500
+    finally:
+        medsam_gate.release()
+
+
 @app.route("/health", methods=["GET"])
 def health_api():
     try:
@@ -686,6 +753,7 @@ def health_api():
                     "backend":    w.backend if w else "?",
                     "classes":    list(w.names.values()) if w else [],
                     "user_count": entry.get("user_count", 0),
+                    "pinned": entry.get("pinned", False),
                 }
         return jsonify({
             "status":          "ok",
@@ -697,6 +765,7 @@ def health_api():
             "active_slots":    len(active_models),
             "max_slots":       MAX_SLOTS,
             "models":          models_info,
+            "medsam":          dict(medsam_state),
         }), 200
     except Exception as exc:
         return jsonify({"status": "error", "error": str(exc)}), 500
@@ -704,6 +773,7 @@ def health_api():
 
 # ── Startup ───────────────────────────────────────────────────────────────────
 threading.Thread(target=_cleanup_worker, daemon=True).start()
+threading.Thread(target=preload_medsam, daemon=True).start()
 
 if __name__ == "__main__":
     import logging

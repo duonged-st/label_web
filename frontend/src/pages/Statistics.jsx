@@ -1,9 +1,36 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Navigation from '../components/Navigation';
 import { Download, Loader2 } from 'lucide-react';
 
 export default function Statistics() {
+  const [mode, setMode] = useState('classification');
+  return (
+    <div className="flex min-h-screen bg-gray-50">
+      <Navigation />
+      <main className="flex-1 min-w-0 p-6 overflow-y-auto">
+        <h1 className="text-2xl font-bold mb-6 text-gray-800">Báo cáo Thống kê</h1>
+        <div role="tablist" aria-label="Loại thống kê" className="mb-6 grid grid-cols-2 rounded border border-gray-200 bg-white">
+          {['Classification', 'Segmentation'].map((label) => {
+            const tab = label.toLowerCase();
+            return <button key={tab} type="button" role="tab" id={`statistics-tab-${tab}`}
+              aria-selected={mode === tab} aria-controls={`statistics-panel-${tab}`}
+              className={`border-b-2 px-3 py-3 text-sm font-semibold ${mode === tab ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-transparent text-gray-600 hover:bg-gray-50'}`}
+              onClick={() => setMode(tab)}>{label}</button>;
+          })}
+        </div>
+        <div id="statistics-panel-classification" role="tabpanel" aria-labelledby="statistics-tab-classification" hidden={mode !== 'classification'}>
+          {mode === 'classification' && <ClassificationStatistics />}
+        </div>
+        <div id="statistics-panel-segmentation" role="tabpanel" aria-labelledby="statistics-tab-segmentation" hidden={mode !== 'segmentation'}>
+          {mode === 'segmentation' && <SegmentationStatistics />}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function ClassificationStatistics() {
   const navigate = useNavigate();
   const [data, setData] = useState({
     totalLabeledImages: 0,
@@ -13,15 +40,18 @@ export default function Statistics() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchStatistics = async () => {
       try {
         const token = localStorage.getItem('token');
         const response = await fetch('/api/statistics/dashboard', {
+          signal: controller.signal,
           headers: { 'Authorization': `Bearer ${token}` }
         });
         
         if (response.ok) {
           const result = await response.json();
+          if (controller.signal.aborted) return;
           setData({
             totalLabeledImages: result.totalLabeledImages || 0,
             userStatistics: result.userStatistics || [],
@@ -29,13 +59,14 @@ export default function Statistics() {
           });
         }
       } catch (error) {
-        console.error('Lỗi tải thống kê:', error);
+        if (!controller.signal.aborted) console.error('Lỗi tải thống kê:', error);
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     };
 
     fetchStatistics();
+    return () => controller.abort();
   }, []);
 
   const handleExportCSV = async (projectId, projectName) => {
@@ -67,25 +98,15 @@ export default function Statistics() {
   };
 
   if (isLoading) {
-    return (
-      <div className="flex min-h-screen bg-gray-50">
-        <Navigation />
-        <main className="flex-1 p-6 flex justify-center items-center">
-          <Loader2 className="w-10 h-10 animate-spin text-blue-600" />
-        </main>
-      </div>
-    );
+    return <div role="status" aria-label="Đang tải thống kê Classification" className="flex justify-center p-6">
+      <Loader2 className="w-10 h-10 animate-spin text-blue-600" />
+    </div>;
   }
 
   const projectStats = data.projectStatistics || data.projectStats || [];
 
   return (
-    <div className="flex min-h-screen bg-gray-50">
-      <Navigation />
-      
-      <main className="flex-1 p-6 overflow-y-auto">
-        <h1 className="text-2xl font-bold mb-6 text-gray-800">Báo cáo Thống kê</h1>
-
+    <>
         <div className="bg-white border border-gray-200 rounded p-6 mb-6 shadow-sm max-w-sm">
           <p className="text-sm font-medium text-gray-500 mb-2 uppercase tracking-wide">Tổng ảnh đã gán nhãn toàn hệ thống</p>
           <p className="text-4xl font-extrabold text-blue-600">{data.totalLabeledImages}</p>
@@ -196,7 +217,60 @@ export default function Statistics() {
           </div>
           
         </div>
-      </main>
-    </div>
+    </>
   );
+}
+
+const reviewCounts = [
+  ['unlabeled', 'Chưa gán', 'bg-gray-50 text-gray-700'],
+  ['pending', 'Chờ duyệt', 'bg-blue-50 text-blue-700'],
+  ['approved', 'Đã duyệt', 'bg-green-50 text-green-700'],
+  ['changes_requested', 'Yêu cầu sửa', 'bg-amber-50 text-amber-800']
+];
+
+function SegmentationStatistics() {
+  const [projects, setProjects] = useState(null);
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/statistics/segmentation', {
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+    }).then(async (response) => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Không thể tải thống kê Segmentation.');
+      if (!controller.signal.aborted) setProjects(data.projectStatistics);
+    }).catch((failure) => {
+      if (!controller.signal.aborted) setError(failure.message);
+    });
+    return () => controller.abort();
+  }, [attempt]);
+
+  if (error) return <div role="alert" className="flex flex-wrap items-center gap-3 rounded border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+    {error}
+    <button type="button" className="underline" onClick={() => { setError(''); setAttempt((value) => value + 1); }}>Thử lại</button>
+  </div>;
+  if (!projects) return <div role="status" aria-label="Đang tải thống kê Segmentation" className="flex justify-center p-6">
+    <Loader2 className="w-10 h-10 animate-spin text-blue-600" />
+  </div>;
+  if (!projects.length) return <p className="rounded border border-gray-200 bg-white p-8 text-center text-gray-500">Chưa có bộ dữ liệu nào.</p>;
+
+  return <div className="space-y-4">
+    <h2 className="text-xl font-bold text-gray-800">Tiến độ Segmentation theo bộ dữ liệu</h2>
+    {projects.map((project) => <article key={project._id} aria-label={project.name} className="rounded border border-gray-200 bg-white p-5 shadow-sm">
+      <h3 className="mb-4 text-lg font-bold text-blue-700">{project.name}</h3>
+      <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
+        <div className="rounded bg-gray-100 p-3 text-gray-800">
+          <dt className="text-xs">Tổng ảnh</dt>
+          <dd className="text-xl font-bold">{project.totalImages}</dd>
+        </div>
+        {reviewCounts.map(([status, label, color]) => <div key={status} className={`rounded p-3 ${color}`}>
+          <dt className="text-xs">{label}</dt>
+          <dd className="text-xl font-bold">{project.counts[status]}</dd>
+        </div>)}
+      </dl>
+    </article>)}
+  </div>;
 }
