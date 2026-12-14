@@ -433,9 +433,16 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({
       </Suspense>
       {samPending && <div className="pointer-events-none absolute inset-0 grid place-items-center bg-slate-900/10 p-3">
         <div className="flex flex-wrap items-center justify-center gap-3 rounded-lg border border-blue-200 bg-white px-4 py-3 text-sm text-blue-900 shadow-lg">
-          <span role="status" className="inline-flex items-center gap-2 font-medium">
+          <span role="status" aria-atomic="true" className="inline-flex items-center gap-2 font-medium">
             <Loader2 aria-hidden="true" size={18} className="motion-safe:animate-spin text-blue-600" />
-            MedSAM đang tạo mask…
+            {sam.state === 'queued' ? (
+              <span>
+                MedSAM · Vị trí chờ {sam.position}
+                <span className="block text-xs font-normal text-blue-800">
+                  Còn {sam.position} yêu cầu phía trước. Tự chạy khi đến lượt.
+                </span>
+              </span>
+            ) : sam.state === 'processing' ? 'MedSAM đang tạo mask…' : 'Đang gửi yêu cầu MedSAM…'}
           </span>
           <button type="button" onPointerDown={(event) => event.stopPropagation()} onClick={onCancelSam}
             className="pointer-events-auto rounded border border-blue-200 px-3 py-1.5 hover:bg-blue-50">

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { requestJson as api } from '../../../utils/api';
+import { requestSam } from '../utils/medsamStream';
 import { createClientId } from '../utils/segmentation';
 import { MAX_RASTER_RUNS, pixelBox } from '../utils/rasterMask';
 import { toast } from '../../../utils/toast';
@@ -61,10 +61,10 @@ export function useSegmentationSam({
     setSam(proposal);
     setError('');
     try {
-      const data = await api(`/segmentation/images/${document.imageId}/sam`, {
-        method: 'POST',
-        signal: controller.signal,
-        body: JSON.stringify({ box, width: document.width, height: document.height })
+      const data = await requestSam(document.imageId, {
+        box, width: document.width, height: document.height
+      }, controller.signal, ({ state, position }) => {
+        if (samRequest.current === controller) setSam({ ...proposal, state, position });
       });
       if (samRequest.current !== controller) return;
       if (data.empty) {

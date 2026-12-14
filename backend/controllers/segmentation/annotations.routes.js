@@ -22,20 +22,52 @@ router.get('/segmentation/projects/:projectId', async (req, res) => {
 router.post('/segmentation/images/:imageId/sam', async (req, res) => {
   const controller = new AbortController();
   res.once('close', () => controller.abort());
+  const streaming = req.get('Accept') === 'application/x-ndjson';
+  let heartbeat;
+  const publish = event => {
+    if (res.destroyed || res.writableEnded) return;
+    if (!res.headersSent) {
+      res.set({
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        'X-Accel-Buffering': 'no'
+      });
+      heartbeat = setInterval(() => {
+        if (!res.destroyed && !res.writableNeedDrain) res.write('\n');
+      }, 15000);
+    }
+    res.write(JSON.stringify(event) + '\n');
+  };
   try {
     const result = await predictImageSam(req.user, req.params.imageId, req.body, controller.signal, {
       onActivityImage: trackActivity(req),
-      isAborted: () => res.destroyed
+      progress: streaming ? publish : undefined
     });
     if (res.destroyed) return;
     req.audit?.('sam', {
       projectId: req.activityImage.projectId,
       imageId: req.activityImage.imageId
     });
-    res.set('Cache-Control', 'no-store');
-    res.json(result);
+    if (streaming) {
+      publish({ state: 'done', result });
+      res.end();
+    } else {
+      res.set('Cache-Control', 'no-store').json(result);
+    }
   } catch (error) {
-    if (!res.destroyed) sendError(res, error);
+    if (res.destroyed) return;
+    if (!res.headersSent) return sendError(res, error);
+    // After the first progress event the HTTP status is already 200.
+    req.audit?.('api_error', {
+      route: req.route.path, method: req.method, status: error.status || 500, ...req.activityImage
+    });
+    publish({
+      state: 'error', status: error.status || 500,
+      message: error.status ? error.message : 'Không thể xử lý yêu cầu MedSAM.'
+    });
+    res.end();
+  } finally {
+    clearInterval(heartbeat);
   }
 });
 

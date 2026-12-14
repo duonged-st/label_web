@@ -77,6 +77,12 @@ Tab **Thống kê → Segmentation** đếm mỗi ảnh một lần theo trạng
 
 ## MedSAM và triển khai
 
+Khi nhiều người gửi Box, backend xếp yêu cầu hợp lệ theo thứ tự tiếp nhận. **Vị trí chờ 1** nghĩa là còn một yêu cầu đang xử lý trước bạn. Vị trí giảm tự động khi có người hoàn tất hoặc hủy. Đến lượt, MedSAM chạy ngay và trả về bản xem trước để bạn quyết định có áp dụng hay không.
+
+Hàng đợi dùng chung cho các dự án trên một tiến trình backend, gồm một lượt chạy và tối đa 16 lượt chờ. Mỗi tài khoản được giữ một yêu cầu. Hủy hoặc chuyển ảnh sẽ bỏ lượt chờ ngay. Nếu mô hình đã bắt đầu tính toán, hệ thống bỏ kết quả khi hoàn tất rồi xử lý người kế tiếp. Thời hạn 180 giây cho suy luận tính từ khi đến lượt. Khởi động lại backend sẽ làm mất các yêu cầu đang chờ.
+
+Trình duyệt dùng cùng API POST với `Accept: application/x-ndjson` để nhận trạng thái và kết quả trên một kết nối. Proxy cần chuyển tiếp từng phần phản hồi. Backend gửi `X-Accel-Buffering: no` cho Nginx. Client cũ vẫn nhận một phản hồi JSON khi hoàn tất.
+
 Trong **Gán nhãn theo vùng**, chọn nhãn rồi chọn **SAM** trên thanh công cụ và kéo Box quanh đối tượng. Mask đề xuất hiện trên canvas. **Áp dụng mask SAM** thêm một vùng Brush vào bản nháp, có thể sửa bằng Brush/Eraser và Undo/Redo trước khi lưu. **Hủy SAM** hoặc Esc hủy đề xuất. Chuyển ảnh hoặc dataset hủy yêu cầu cũ và loại bỏ kết quả đến muộn.
 
 MedSAM nằm trong container **ai-service**. Backend xác thực quyền ảnh trước khi chuyển object key MinIO và tọa độ Box sang API nội bộ /segment. Token nội bộ dùng chung cấu hình AI_SERVICE_TOKEN. Các API Classification tiếp tục sử dụng cơ chế model hiện tại.

@@ -1,11 +1,13 @@
 const mongoose = require('mongoose');
 const Image = require('../../models/Image');
+const User = require('../../models/User');
 const Segmentation = require('../../models/Segmentation');
 const FinalMask = require('../../models/FinalMask');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { validateAnnotation, areRegionsEqual } = require('../../utils/segmentationValidation');
-const { predictMedSAM } = require('../../utils/medsam');
+const { predictMedSAM, validateSamInput } = require('../../utils/medsam');
+const { enqueueMedSam } = require('./medsamQueue');
 const { reviewFor } = require('../../utils/segmentationReview');
 const {
   ANNOTATION_STATES,
@@ -49,14 +51,26 @@ async function getProjectSegmentationSummary(user, projectId) {
   });
 }
 
-async function predictImageSam(user, imageId, body, signal, { onActivityImage = null, isAborted = null } = {}) {
-  const { image } = await accessImage(user, imageId, onActivityImage);
-  const result = await predictMedSAM(image, body, signal);
-  const aborted = typeof isAborted === 'function' ? isAborted() : Boolean(signal?.aborted);
-  if (!aborted) {
-    await accessImage(user, imageId, onActivityImage);
-  }
-  return result;
+async function predictImageSam(user, imageId, body, signal, { onActivityImage, progress } = {}) {
+  const input = validateSamInput(body);
+  await accessImage(user, imageId, onActivityImage);
+  // A project may be reassigned while this request is queued or running.
+  const currentImage = async () => {
+    const account = await User.findById(user.userId).select('role allowedProjects projectPermissions');
+    if (!account) fail(403, 'Tài khoản không còn tồn tại.');
+    return accessImage(account, imageId);
+  };
+  return enqueueMedSam({
+    userId: user.userId, signal, progress,
+    execute: async () => {
+      const { image } = await currentImage();
+      signal.throwIfAborted();
+      const result = await predictMedSAM(image, input, signal);
+      signal.throwIfAborted();
+      await currentImage();
+      return result;
+    }
+  });
 }
 
 async function loadOrSaveImageSegmentation(user, imageId, { isPut = false, body = null, onActivityImage = null } = {}) {

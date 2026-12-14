@@ -66,6 +66,66 @@ test('Classification saves the selected label without calling Segmentation', asy
   expect(errors).toEqual([]);
 });
 
+test('MedSAM updates queue position, cancels and previews only the current suggestion', async ({ page }) => {
+  const { errors } = await mockApp(page);
+  await page.route('**/api/segmentation/images/scan', route => route.fulfill({ json: {
+    projectId: 'demo', imageId: 'scan', userId: 'user', filename: 'scan.png', classes,
+    revision: 0, width: 256, height: 256, regions: [], annotationState: 'unannotated'
+  } }));
+  // Playwright route.fulfill buffers entire responses. Deliver one stream event per UI step.
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (!String(url).endsWith('/images/scan/sam')) return original(url, options);
+      const stream = new ReadableStream({
+        start(controller) {
+          window.samSignal = options.signal;
+          options.signal.addEventListener('abort', () => controller.error(options.signal.reason));
+          window.pushSam = event => {
+            const bytes = new TextEncoder().encode('\n' + JSON.stringify(event) + '\n');
+            controller.enqueue(bytes.slice(0, 5));
+            controller.enqueue(bytes.slice(5));
+            if (event.state === 'done') controller.close();
+          };
+          window.pushSam({ state: 'queued', position: 2 });
+        }
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }));
+    };
+  });
+  await page.goto('/labeling?mode=segmentation&project=demo&image=scan');
+  const editor = page.locator('#panel-segmentation');
+  await editor.getByRole('button', { name: /^A1/ }).click();
+  await editor.getByRole('button', { name: /SAM \(S\)/ }).click();
+  const viewport = editor.getByTestId('segmentation-viewport');
+  const draw = async () => {
+    const { x, y, width, height } = await viewport.boundingBox();
+    await page.mouse.move(x + width / 2 - 45, y + height / 2 - 45);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2 + 45, y + height / 2 + 45);
+    await page.mouse.up();
+    await expect(viewport).toContainText('Vị trí chờ 2');
+  };
+  await draw();
+  await viewport.getByRole('button', { name: 'Hủy SAM' }).click();
+  await expect(viewport).toHaveAttribute('aria-busy', 'false');
+  expect(await page.evaluate(() => window.samSignal.aborted)).toBe(true);
+  await draw();
+  await page.evaluate(() => window.pushSam({ state: 'queued', position: 1 }));
+  await expect(viewport).toContainText('Vị trí chờ 1');
+  await page.evaluate(() => window.pushSam({ state: 'processing' }));
+  await expect(viewport).toContainText('MedSAM đang tạo mask');
+  await page.evaluate(() => window.pushSam({ state: 'done', result: {
+    empty: false, baseShape: { type: 'rle', box: { x: 110, y: 110, width: 32, height: 32 }, runs: [0, 1024] }
+  } }));
+  const apply = editor.getByRole('button', { name: 'Áp dụng mask SAM' });
+  await expect(apply).toBeVisible();
+  await apply.click();
+  await expect(apply).toBeHidden();
+  await expect(editor.getByRole('button', { name: 'Lưu', exact: true })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
 test('Segmentation keeps the exact brush stroke across a failed save and reload', async ({ page }) => {
   const { errors } = await mockApp(page);
   const attempts = [];
