@@ -9,8 +9,12 @@ ai-service/models/
 ai-service/__pycache__/
 ai-service/medsam_vendor/**/__pycache__/
 
-# --- NODE SERVICES ---
+# --- LOCAL ENVIRONMENT ---
 .env
+.env.*
+!.env.example
+
+# --- NODE SERVICES ---
 /frontend/node_modules/
 /backend/node_modules/
 /frontend/dist/

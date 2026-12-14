@@ -81,34 +81,22 @@ git clone https://github.com/duonged-st/label_web.git
 cd label_web
 ```
 
-### 2. Configure the backend
+### 2. Configure Docker Compose and the application
 
-Create the local environment file:
+For a new installation, create both files from the repository root. If local files already exist, keep them and compare them with the examples before adding missing variables.
 
 ```bash
-cp backend/.env.example backend/.env
+test -f .env || cp .env.example .env
+test -f backend/.env || cp backend/.env.example backend/.env
 ```
 
-For the current `docker-compose.yml`, use the following development configuration. Generate a new JWT secret with `openssl rand -hex 32` and choose your own admin password.
+Replace the placeholders before starting the services.
 
-```dotenv
-MONGO_URI=mongodb://admin:admin@mongodb:27017/image_annotation?authSource=admin
-JWT_SECRET=replace-with-at-least-32-random-characters
+1. In `.env`, choose credentials for MongoDB and MinIO. For an existing installation, keep the credentials used by the running services.
+2. In `backend/.env`, put the MongoDB username and password in `MONGO_URI`. Percent-encode special characters in the URI. Set `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` to match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` for the bundled MinIO service.
+3. Generate separate values for `JWT_SECRET` and `AI_SERVICE_TOKEN` by running `openssl rand -hex 32` twice. Choose an initial admin password of at least 12 characters.
 
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=replace-with-a-password-of-at-least-12-characters
-
-MINIO_ENDPOINT=minio
-MINIO_PORT=9000
-MINIO_ACCESS_KEY=admin
-MINIO_SECRET_KEY=admin123
-AI_MODEL_BUCKET=aimodels
-
-AI_SERVICE_URL=http://ai-service:5001
-CORS_ORIGINS=http://localhost
-```
-
-> The MongoDB and MinIO credentials above match the repository's current Docker Compose defaults and are intended for local development only.
+Docker Compose passes `backend/.env` to the backend and AI service. The frontend uses relative `/api` URLs through Nginx and needs no environment file. Keep both local files out of Git.
 
 ### 3. Start the application
 
@@ -302,7 +290,7 @@ docker compose ps
 ## Troubleshooting
 
 * **Backend exits at startup:** Ensure `backend/.env` exists and `JWT_SECRET` contains at least 32 characters.
-* **MongoDB authentication fails:** Ensure the credentials in `MONGO_URI` match the values in `docker-compose.yml`.
+* If MongoDB authentication fails, check that `MONGO_URI` uses the credentials configured when the database was initialized.
 * **Image or model storage fails:** Ensure the backend, AI service, and MinIO use matching access keys and bucket names.
 * **AI prediction is unavailable:** Load the model from Model Management and check http://localhost:5001/health.
 * **Frontend changes do not appear:** Rebuild it with `docker compose up -d --build frontend`.
