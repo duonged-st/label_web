@@ -1,39 +1,50 @@
 services:
   mongodb:
-    image: mongo:latest 
+    image: mongo:latest
     ports:
-      - "27019:27017"  
+      - "127.0.0.1:27019:27017"
     environment:
-      MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD: admin
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?Set MONGO_INITDB_ROOT_USERNAME in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in .env}
     volumes:
       - ./mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "mongodb://mongodb:27017/admin?directConnection=true&serverSelectionTimeoutMS=2000", "--quiet", "--norc", "--eval", "quit(db.adminCommand({ ping: 1 }).ok === 1 ? 0 : 1)"]
+      interval: 5s
+      timeout: 5s
+      start_period: 120s
+      retries: 6
   backend:
     build: ./backend
     depends_on:
-      - mongodb
-      - ai-service
+      mongodb:
+        condition: service_healthy
+      ai-service:
+        condition: service_started
     ports:
-      - "5000:5000"   
+      - "127.0.0.1:5000:5000"
     env_file:
-      - ./backend/.env 
+      - ./backend/.env
     environment:
       AI_SERVICE_URL: http://ai-service:5001
+    healthcheck:
+      test: ["CMD", "node", "-e", "const socket = require('node:net').connect(Number(process.env.PORT) || 5000, '127.0.0.1'); socket.once('connect', () => socket.end()); socket.once('error', () => process.exit(1));"]
+      interval: 5s
+      timeout: 4s
+      start_period: 140s
+      retries: 6
   frontend:
-    build: ./frontend 
+    build: ./frontend
     ports:
-      - "80:80"          
+      - "80:80"
     depends_on:
-      - backend   
+      backend:
+        condition: service_healthy
   ai-service:
-    build: ./ai-service
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+    extends:
+      service: ai-device-${LABELWEB_DEVICE:-cpu}
+    profiles: !reset []
+    scale: 1
     env_file:
       - ./backend/.env
     depends_on:
@@ -41,8 +52,6 @@ services:
     environment:
       MINIO_ENDPOINT: minio
       MINIO_PORT: 9000
-      MINIO_ACCESS_KEY: admin
-      MINIO_SECRET_KEY: admin123
       MINIO_BUCKET: aimodels
       MEDSAM_CHECKPOINT: /models/medsam_vit_b.pth
     volumes:
@@ -51,11 +60,27 @@ services:
   minio:
     image: minio/minio
     ports:
-      - "9000:9000" 
-      - "9001:9001" 
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: admin123
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     volumes:
       - ./minio_data:/data
     command: server /data --console-address ":9001"
+
+  # These settings are inherited by ai-service. The templates run zero containers.
+  ai-device-cpu: &ai-device-template
+    profiles: [ai-device-templates]
+    scale: 0
+    build: ./ai-service
+
+  ai-device-gpu:
+    <<: *ai-device-template
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

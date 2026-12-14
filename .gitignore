@@ -9,18 +9,26 @@ ai-service/models/
 ai-service/__pycache__/
 ai-service/medsam_vendor/**/__pycache__/
 
-# --- BACKEND ---
-backend/node_modules/
-backend/.env
-backend/dist/
-backend/*.log
-
-# --- FRONTEND ---
-frontend/node_modules/
-frontend/.env
-frontend/dist/
+# --- NODE SERVICES ---
+.env
+/frontend/node_modules/
+/backend/node_modules/
+/frontend/dist/
+/backend/dist/
+frontend/**/*.log
+backend/**/*.log
+backend/**/*.docx
+backend/**/*.pdf
+backend/**/*.pptx
+backend/**/*.mp4
+backend/**/~$*
+frontend/**/logs/
+frontend/**/dist-ssr/
+frontend/**/*.local
 frontend/build/
 frontend/.eslintcache
+/frontend/test-results/
+/frontend/playwright-report/
 
 # --- SYSTEM & TOOLS ---
 /.git-backups/
@@ -28,3 +36,8 @@ frontend/.eslintcache
 Thumbs.db
 .vscode/
 .idea/
+frontend/**/*.suo
+frontend/**/*.ntvs*
+frontend/**/*.njsproj
+frontend/**/*.sln
+frontend/**/*.sw?
