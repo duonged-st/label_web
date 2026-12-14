@@ -38,6 +38,7 @@ async function mockApp(page) {
     if (path === '/api/projects') json = [{ _id: 'demo', name: 'Demo', labels: ['A1'] }];
     if (path.endsWith('/shuffle-seed')) json = { shuffleSeed: 'test' };
     if (path === '/api/images') json = { images: [{ ...image, status: 'Chưa gán', finalLabels: [] }] };
+    if (path === '/api/segmentation/projects/demo') json = { classes, annotations: [] };
     if (path === '/api/segmentation/review/projects/demo') {
       json = { classes, images: [{ ...image, raterIds: raters, reviewStatus: 'pending', snapshot: 's' }] };
     }
@@ -62,6 +63,41 @@ test('Classification saves the selected label without calling Segmentation', asy
   expect((await save).postDataJSON()).toEqual({ projectId: 'demo', imageId: 'scan', finalLabels: ['A1'] });
   await expect(page.getByText(/Đã lưu.*A1/).first()).toBeVisible();
   expect(requests.filter(path => path.startsWith('/api/segmentation'))).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('Segmentation keeps the exact brush stroke across a failed save and reload', async ({ page }) => {
+  const { errors } = await mockApp(page);
+  const attempts = [];
+  let saved = {
+    projectId: 'demo', imageId: 'scan', userId: 'user', filename: 'scan.png', classes,
+    revision: 0, width: 256, height: 256, regions: [], annotationState: 'unannotated'
+  };
+  await page.route('**/api/segmentation/images/scan', route => {
+    if (route.request().method() === 'PUT') {
+      const payload = route.request().postDataJSON();
+      attempts.push(payload);
+      if (attempts.length === 1) return route.abort('connectionfailed');
+      saved = { ...saved, ...payload, revision: 1 };
+    }
+    return route.fulfill({ json: saved });
+  });
+  await page.goto('/labeling?mode=segmentation&project=demo&image=scan');
+  const editor = page.locator('#panel-segmentation');
+  await editor.getByRole('button', { name: /^A1/ }).click();
+  await editor.getByRole('button', { name: /Brush \(B\)/ }).click();
+  await editor.getByTestId('segmentation-viewport').click();
+  const save = editor.getByRole('button', { name: 'Lưu', exact: true });
+  await save.click();
+  await expect(editor.locator('footer')).toContainText('Cần xử lý lỗi');
+  expect(attempts[0].regions).toMatchObject([{ type: 'brush', classId: 1 }]);
+  page.once('dialog', dialog => dialog.accept());
+  await page.reload();
+  await expect(editor.locator('footer')).toContainText('Đã khôi phục bản nháp');
+  await save.click();
+  await expect(editor.locator('footer')).toContainText('Đã lưu · v1');
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
   expect(errors).toEqual([]);
 });
 
