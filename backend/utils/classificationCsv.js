@@ -10,6 +10,11 @@ const csvField = (value) => {
   return `"${text.replace(/"/g, '""')}"`;
 };
 
+function serializeCsv(header, rows) {
+  // UTF-8 BOM preserves Vietnamese in Excel.
+  return '\uFEFF' + [header, ...rows].map((row) => row.map(csvField).join(',')).join('\r\n');
+}
+
 function classificationCsv(evaluations, usernames = new Map()) {
   const images = new Map();
   for (const evaluation of evaluations) {
@@ -68,9 +73,7 @@ function classificationCsv(evaluations, usernames = new Map()) {
       ]);
     }
   }
-  // UTF-8 BOM preserves Vietnamese in Excel; CRLF and escaped fields also support CSV readers.
-  const csv = '\uFEFF' + [header, ...rows].map((row) => row.map(csvField).join(',')).join('\r\n');
-  return { header, rows, csv };
+  return { header, rows, csv: serializeCsv(header, rows) };
 }
 
-module.exports = { classificationCsv };
+module.exports = { classificationCsv, serializeCsv };

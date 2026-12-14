@@ -6,6 +6,9 @@ const path = require('path');
 const User = require('../models/User');
 const { jwtSecret } = require('../config/security');
 const { validateAccountCredentials } = require('../utils/accountSecurity');
+const { verifyToken } = require('../middleware/authmiddleware');
+const { record } = require('../utils/activity');
+const Presence = require('../models/ActivityPresence');
 const router = express.Router();
 
 const AUTH_LOG_DIR = path.join(__dirname, '..', 'logs');
@@ -77,6 +80,7 @@ router.post('/login', async (req, res) => {
       jwtSecret,
       { expiresIn: '1h' }
     );
+    void record(user, 'login');
     logAuthEvent({ type: 'LOGIN_SUCCESS', username: user.username, role: normalizeRole, req });
     res.json({ message: 'Đăng nhập thành công', token, role: normalizeRole, username: user.username });
   } catch (error) {
@@ -85,41 +89,18 @@ router.post('/login', async (req, res) => {
   }
 });
 
-router.post('/auth-activity', async (req, res) => {
-  const authHeader = req.headers.authorization || '';
-  const tokenFromHeader = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const tokenFromBody = String(req.body?.token || '').trim();
-  const token = tokenFromHeader || tokenFromBody;
-  const event = String(req.body?.event || 'UNKNOWN').toUpperCase();
-  const reason = String(req.body?.reason || '').trim();
-
-  if (!token) {
-    logAuthEvent({ type: event || 'UNKNOWN', reason: reason || 'missing_token', req });
-    return res.status(200).json({ message: 'Đã ghi nhận activity (không có token).' });
+router.post('/auth-activity', verifyToken, async (req, res) => {
+  const event = req.body?.event;
+  if (!['LOGOUT_CLICK', 'BROWSER_CLOSE'].includes(event)) return res.sendStatus(400);
+  const logout = event === 'LOGOUT_CLICK';
+  const { username, role, userId } = req.user;
+  logAuthEvent({ type: event, username, role, req });
+  if (logout) {
+    await Presence.updateMany({ userId, loggedOut: false }, { $set: { loggedOut: true } })
+      .catch(() => console.warn('Không cập nhật được trạng thái đăng xuất.'));
   }
-
-  try {
-    const decoded = jwt.verify(token, jwtSecret);
-    const user = await User.findById(decoded.userId).select('username role');
-
-    if (!user) {
-      logAuthEvent({ type: event || 'UNKNOWN', reason: reason || 'user_not_found', req });
-      return res.status(200).json({ message: 'Đã ghi nhận activity (không tìm thấy user).' });
-    }
-
-    logAuthEvent({
-      type: event || 'UNKNOWN',
-      username: user.username,
-      role: String(user.role || 'user').toLowerCase(),
-      reason,
-      req
-    });
-
-    return res.status(200).json({ message: 'Đã ghi nhận activity.' });
-  } catch (error) {
-    logAuthEvent({ type: event || 'UNKNOWN', reason: reason || 'invalid_or_expired_token', req });
-    return res.status(200).json({ message: 'Đã ghi nhận activity (token không hợp lệ/hết hạn).' });
-  }
+  await record(req.user, logout ? 'logout' : 'leave', { source: 'browser' });
+  res.sendStatus(204);
 });
 
 router.post('/register', async (req, res) => {

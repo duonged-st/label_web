@@ -4,7 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const mongoose = require('mongoose');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('node:crypto');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
 const { verifyAdmin } = require('../middleware/authmiddleware');
@@ -21,16 +21,15 @@ const router = express.Router();
       await minioClient.makeBucket(BUCKET_NAME);
       console.log(`Đã tạo bucket "${BUCKET_NAME}" trên MinIO`);
     }
-    const policy = JSON.stringify({
-      Version: '2012-10-17',
-      Statement: [{
-        Effect: 'Allow',
-        Principal: { AWS: ['*'] },
-        Action: ['s3:GetObject'],
-        Resource: [`arn:aws:s3:::${BUCKET_NAME}/*`]
-      }]
-    });
-    await minioClient.setBucketPolicy(BUCKET_NAME, policy);
+    try {
+      // Lock down bucket to private; images are served via authenticated backend routes.
+      await minioClient.setBucketPolicy(BUCKET_NAME, '');
+    } catch (policyErr) {
+      const code = policyErr?.code || '';
+      if (code !== 'NoSuchBucketPolicy' && policyErr?.statusCode !== 404) {
+        console.warn('Không thể xóa bucket policy công khai trên MinIO:', policyErr.message);
+      }
+    }
   } catch (err) {
     console.error('Lỗi khởi tạo MinIO bucket:', err);
   }
@@ -77,7 +76,7 @@ const uploadFileWithRetry = async (file, projectId, storageKey, maxRetries = 3) 
       return {
         filename: file.originalname,
         storageKey,
-        path: `/minio-storage/${BUCKET_NAME}/${storageKey}`,
+        path: '',
         projectId,
         status: 'Chưa gán'
       };
@@ -184,7 +183,7 @@ router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => 
     // Bước 1: Upload tất cả lên MinIO
     const uploadAttempts = files.map((file) => ({
       file,
-      storageKey: `${uuidv4()}-${file.originalname}`
+      storageKey: `${randomUUID()}-${file.originalname}`
     }));
     const startedKeys = [];
     let imageDocs;
@@ -195,7 +194,10 @@ router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => 
       await rollbackMinioUploads(startedKeys);
       throw uploadError;
     }
-    imageDocs.forEach((doc) => { doc._id = new mongoose.Types.ObjectId(); });
+    imageDocs.forEach((doc) => {
+      doc._id = new mongoose.Types.ObjectId();
+      doc.path = `/api/images/${doc._id}/file`;
+    });
 
     // Bước 2: Lưu vào DB — nếu lỗi ở đây sẽ rollback MinIO
     try {
@@ -216,6 +218,7 @@ router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => 
       throw dbError;
     }
 
+    req.audit?.('upload', { projectId, count: imageDocs.length, imageId: imageDocs.length === 1 ? imageDocs[0]._id : undefined });
     res.status(200).json({
       message: `Đã upload và lưu thông tin thành công ${files.length} ảnh lên MinIO!`,
       data: imageDocs

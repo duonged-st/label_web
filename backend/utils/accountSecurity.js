@@ -28,7 +28,7 @@ const validateAccountCredentials = (input = {}) => {
 
 const normalizeManagedRole = (role) => {
   const normalizedRole = String(role || 'user').toLowerCase();
-  return ['user', 'admin'].includes(normalizedRole) ? normalizedRole : null;
+  return ['user', 'reviewer', 'admin'].includes(normalizedRole) ? normalizedRole : null;
 };
 
 module.exports = {

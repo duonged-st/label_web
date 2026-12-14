@@ -1,40 +1,59 @@
 const express = require('express');
-const Evaluation = require('../models/Evaluation'); 
-const Image = require('../models/Image'); 
+const Evaluation = require('../models/Evaluation');
+const Image = require('../models/Image');
 const Project = require('../models/Project');
 const Segmentation = require('../models/Segmentation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const { getImageDisplayName } = require('../utils/imageFile');
 const { reviewFor } = require('../utils/segmentationReview');
-const { getImagePartMap, getProjectPermissionEntry, normalizeRole } = require('../utils/projectAccess');
+const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../utils/segmentationState');
+const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
+const { getImagePartMap, getProjectPermissionEntry } = require('../utils/projectAccess');
 const router = express.Router();
 
 router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
   try {
     const projects = await Project.find().select('_id name').sort({ createdAt: -1 }).lean();
     const projectId = { $in: projects.map(({ _id }) => _id) };
-    const [images, groups] = await Promise.all([
+    const [images, summaries] = await Promise.all([
       Image.aggregate([
         { $match: { projectId, deletionPending: { $ne: true } } },
         { $project: { projectId: 1, 'segmentationReview.status': 1, 'segmentationReview.snapshot': 1 } }
       ]),
-      Segmentation.aggregate([
-        { $match: { projectId } },
-        { $group: { _id: '$imageId', annotations: { $push: { _id: '$_id', revision: '$revision' } } } }
-      ])
+      resolveSegmentationSummaries(Segmentation, { projectId })
     ]);
-    const byImage = new Map(groups.map(({ _id, annotations }) => [String(_id), annotations]));
+    const byImage = new Map();
+    for (const item of summaries) {
+      const key = String(item.imageId);
+      if (!byImage.has(key)) byImage.set(key, []);
+      byImage.get(key).push(item);
+    }
     const projectStatistics = projects.map((project) => ({
-      ...project, totalImages: 0,
+      ...project,
+      totalImages: 0,
+      completedImages: 0,
+      positiveImages: 0,
+      negativeImages: 0,
+      mixedNegativeImages: 0,
       counts: { unlabeled: 0, pending: 0, approved: 0, changes_requested: 0 }
     }));
     const byProject = new Map(projectStatistics.map((project) => [String(project._id), project]));
     for (const image of images) {
       const project = byProject.get(String(image.projectId));
-      const { status } = reviewFor(image.segmentationReview, byImage.get(String(image._id)) || []);
+      if (!project) continue;
+      const completed = filterCompletedAnnotations(byImage.get(String(image._id)) || []);
+      const { status } = reviewFor(image.segmentationReview, completed);
       project.totalImages++;
       project.counts[status]++;
+      if (completed.length > 0) {
+        project.completedImages++;
+        const hasPos = completed.some((ann) => resolveAnnotationState(ann) === ANNOTATION_STATES.ANNOTATED);
+        const hasNeg = completed.some((ann) => resolveAnnotationState(ann) === ANNOTATION_STATES.NEGATIVE);
+        if (hasPos) project.positiveImages++;
+        if (hasNeg && !hasPos) project.negativeImages++;
+        if (hasNeg && hasPos) project.mixedNegativeImages++;
+      }
     }
     res.json({ projectStatistics });
   } catch (error) {
@@ -47,26 +66,26 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
     const totalEvaluated = (await Evaluation.distinct('imageId')).length;
     const userStats = await Evaluation.aggregate([
-      { 
-        $group: { 
-          _id: "$userId", 
-          totalLabeled: { $sum: 1 } 
-        } 
+      {
+        $group: {
+          _id: '$userId',
+          totalLabeled: { $sum: 1 }
+        }
       },
       {
         $lookup: {
-          from: "users", 
-          localField: "_id",
-          foreignField: "_id",
-          as: "userInfo"
+          from: 'users',
+          localField: '_id',
+          foreignField: '_id',
+          as: 'userInfo'
         }
       },
-      { $unwind: "$userInfo" },
+      { $unwind: '$userInfo' },
       {
         $project: {
           _id: 0,
           userId: { $toString: '$_id' },
-          userName: "$userInfo.username",
+          userName: '$userInfo.username',
           totalLabeled: 1
         }
       },
@@ -155,17 +174,17 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       const labeledImageIds = await Evaluation.distinct('imageId', { projectId: p._id });
       const labeledImages = labeledImageIds.length;
       const evals = await Evaluation.find({ projectId: p._id });
-      let labelCounts = {};
+      const labelCounts = {};
       let totalLabels = 0;
-      evals.forEach(ev => {
+      evals.forEach((ev) => {
         if (ev.finalLabels && Array.isArray(ev.finalLabels)) {
-          ev.finalLabels.forEach(label => {
+          ev.finalLabels.forEach((label) => {
             labelCounts[label] = (labelCounts[label] || 0) + 1;
             totalLabels++;
           });
         }
       });
-      let labelDistribution = Object.entries(labelCounts).map(([label, count]) => ({
+      const labelDistribution = Object.entries(labelCounts).map(([label, count]) => ({
         label,
         percentage: totalLabels > 0 ? ((count / totalLabels) * 100).toFixed(1) : 0
       })).sort((a, b) => b.percentage - a.percentage);
@@ -184,7 +203,7 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       projectStatistics: projectStats
     });
   } catch (error) {
-    console.error("Lỗi khi lấy thống kê:", error);
+    console.error('Lỗi khi lấy thống kê:', error);
     res.status(500).json({ message: 'Lỗi server khi thống kê dữ liệu' });
   }
 });
@@ -203,12 +222,13 @@ router.get('/statistics/user/:userId', verifyAdmin, async (req, res) => {
       .populate('projectId', 'name')
       .sort({ evaluatedAt: -1 });
 
-    const enrichedEvaluations = evaluations.map((eval) => ({
-      filename: getImageDisplayName(eval.imageId),
-      path: eval.imageId?.path || '',
-      projectName: eval.projectId?.name || 'Unknown Project',
-      finalLabels: eval.finalLabels || [],
-      evaluatedAt: eval.evaluatedAt
+    const enrichedEvaluations = evaluations.map((ev) => ({
+      imageId: ev.imageId?._id || null,
+      filename: getImageDisplayName(ev.imageId),
+      path: ev.imageId?._id ? `/api/images/${ev.imageId._id}/file` : '',
+      projectName: ev.projectId?.name || 'Unknown Project',
+      finalLabels: ev.finalLabels || [],
+      evaluatedAt: ev.evaluatedAt
     }));
 
     res.status(200).json({

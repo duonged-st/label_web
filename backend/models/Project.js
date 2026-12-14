@@ -9,6 +9,7 @@ const projectSchema = new mongoose.Schema({
   splitRatios: [{ type: Number }],
   imagesPerPart: { type: Number, default: null },
   partSequence: { type: Number, default: 0 },
+  splitPending: { type: Boolean, select: false },
   createdAt: { type: Date, default: Date.now }
 });
 module.exports = mongoose.model('Project', projectSchema);

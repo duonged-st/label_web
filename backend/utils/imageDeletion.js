@@ -1,19 +1,34 @@
 const Image = require('../models/Image');
 const Evaluation = require('../models/Evaluation');
 const Segmentation = require('../models/Segmentation');
-const { minioClient, BUCKET_NAME } = require('../config/minio');
+const FinalMask = require('../models/FinalMask');
+const { minioClient, BUCKET_NAME, FINAL_MASK_BUCKET } = require('../config/minio');
 const { getImageObjectName } = require('./imageFile');
 
 const isObjectMissing = (error) =>
   error && (error.code === 'NotFound' || error.code === 'NoSuchKey' || error.statusCode === 404);
 
-const removeObjectSafe = async (objectName) => {
+const removeObjectSafe = async (objectName, bucket = BUCKET_NAME) => {
+  if (!objectName) return;
   try {
-    await minioClient.removeObject(BUCKET_NAME, objectName);
+    await minioClient.removeObject(bucket, objectName);
   } catch (error) {
     if (isObjectMissing(error)) return;
     throw error;
   }
+};
+
+const cleanupFinalMaskObjects = async (imageId) => {
+  const finalMasks = await FinalMask.find({ imageId })
+    .select('maskBucket maskStorageKey editableStateKey baseMaskKey')
+    .lean();
+  for (const fm of finalMasks) {
+    const bucket = fm.maskBucket || FINAL_MASK_BUCKET;
+    await removeObjectSafe(fm.maskStorageKey, bucket);
+    if (fm.editableStateKey) await removeObjectSafe(fm.editableStateKey, bucket);
+    if (fm.baseMaskKey) await removeObjectSafe(fm.baseMaskKey, bucket);
+  }
+  await FinalMask.deleteMany({ imageId });
 };
 
 const deleteImageWithStorage = async (image) => {
@@ -28,10 +43,8 @@ const deleteImageWithStorage = async (image) => {
     const objectName = getImageObjectName(image);
     if (objectName) {
       try {
-        await removeObjectSafe(objectName);
+        await removeObjectSafe(objectName, BUCKET_NAME);
       } catch (removeError) {
-        // A lost MinIO acknowledgement can report an error after the object
-        // was removed. Check before deciding whether the DB record is usable.
         try {
           await minioClient.statObject(BUCKET_NAME, objectName);
           storageConfirmedPresent = true;
@@ -42,8 +55,7 @@ const deleteImageWithStorage = async (image) => {
       }
     }
     storageRemoved = true;
-    // If either DB delete fails, the pending record stays hidden and the same
-    // request can be retried. MinIO deletion is idempotent.
+    await cleanupFinalMaskObjects(imageId);
     await Evaluation.deleteMany({ imageId });
     await Segmentation.deleteMany({ imageId });
     await Image.deleteOne({ _id: imageId, deletionPending: true });

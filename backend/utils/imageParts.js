@@ -13,8 +13,15 @@ const writeAssignments = async (images, map, missingOnly) => {
         update: { $set: { partId: String(map.get(String(image._id)).partId) } }
       }
     }));
-  if (updates.length > 0) await Image.bulkWrite(updates, { ordered: false });
-  return Math.max(0, ...[...map.values()].map((part) => Number(part.partId) || 0));
+  if (updates.length > 0) {
+    const result = await Image.bulkWrite(updates, { ordered: false });
+    if (!missingOnly && (result?.acknowledged === false || result?.matchedCount !== updates.length)) {
+      throw new Error('Không xác nhận được việc chia phần cho tất cả ảnh.');
+    }
+  }
+  let lastPartNumber = 0;
+  for (const part of map.values()) lastPartNumber = Math.max(lastPartNumber, Number(part.partId) || 0);
+  return lastPartNumber;
 };
 
 const ensureProjectImageParts = async (project) => {
@@ -27,13 +34,23 @@ const ensureProjectImageParts = async (project) => {
   await Project.updateOne({ _id: project._id }, { $max: { partSequence: lastPartNumber } });
 };
 
-const reassignProjectImageParts = async (project) => {
-  const images = await Image.find({ projectId: project._id }).select(imageFields).lean();
+const planProjectImageParts = (images, project) => {
   const withoutSavedParts = images.map((image) => ({ ...image, partId: null }));
   const { map } = getImagePartMap(withoutSavedParts, project.splitRatios, project.splitPercent, project.imagesPerPart);
-  const lastPartNumber = await writeAssignments(images, map, false);
-  await Project.updateOne({ _id: project._id }, { $set: { partSequence: lastPartNumber } });
-  return lastPartNumber;
+  const changed = images.filter((image) => String(image.partId) !== map.get(String(image._id)).partId);
+  return { map, changed };
+};
+
+const reassignProjectImageParts = async (project, plan) => {
+  const lastPartNumber = await writeAssignments(plan.changed, plan.map, false);
+  const result = await Project.updateOne(
+    { _id: project._id, splitPending: true },
+    { $set: { partSequence: lastPartNumber }, $unset: { splitPending: 1 } }
+  );
+  if (result?.acknowledged === false || result?.matchedCount !== 1) {
+    throw new Error('Không xác nhận được việc hoàn tất chia phần dự án.');
+  }
+  project.partSequence = lastPartNumber;
 };
 
 const canUserAccessImage = async (user, project, image) => {
@@ -50,4 +67,4 @@ const canUserAccessImage = async (user, project, image) => {
   return permission.partIds.some((allowedPartId) => String(allowedPartId) === partId);
 };
 
-module.exports = { ensureProjectImageParts, reassignProjectImageParts, canUserAccessImage };
+module.exports = { ensureProjectImageParts, planProjectImageParts, reassignProjectImageParts, canUserAccessImage };
