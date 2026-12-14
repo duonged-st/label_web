@@ -240,6 +240,10 @@ Specialized technical and workflow guides live under `docs/`:
 
 ```text
 label_web/
+├── .github/
+│   └── workflows/
+│       ├── ci.yml          # Automated tests and frontend build
+│       └── publish.yml     # Stage 1 CD: build and push Docker images
 ├── docs/                   # Specialized feature and workflow documentation
 │   ├── CLASSIFICATION_EXPORT.md
 │   ├── SEGMENTATION.md
@@ -278,7 +282,8 @@ label_web/
 │   ├── medsam_model.py
 │   ├── medsam_vendor/
 │   └── service/            # Runtime, model loaders, inference, cache, API
-└── docker-compose.yml      # Local multi-service environment
+├── docker-compose.yml      # Local multi-service environment
+└── docker-compose.prod.yml # Production/prebuilt Docker Hub stack
 ```
 
 ## Useful Commands
@@ -298,6 +303,93 @@ docker compose up -d --build frontend
 
 # Check container status
 docker compose ps
+```
+
+## Continuous Delivery (Docker Hub)
+
+Stage 1 Continuous Delivery builds and publishes Docker images for `frontend`, `backend`, and `ai-service` to Docker Hub using [`.github/workflows/publish.yml`](.github/workflows/publish.yml). Server SSH access and automated lab deployment are intentionally out of scope for Stage 1.
+
+### 1. GitHub Secrets and Docker Hub Setup
+
+1. Sign in to [Docker Hub](https://hub.docker.com/) and create an Access Token with **Read & Write** permissions (**Account Settings → Personal access tokens**).
+2. In your GitHub repository, open **Settings → Secrets and variables → Actions** and add two repository secrets:
+   - `DOCKERHUB_USERNAME`: Your Docker Hub username (namespace).
+   - `DOCKERHUB_TOKEN`: The Docker Hub Personal Access Token created above.
+3. The workflow pushes to these three repositories under your namespace (Docker Hub creates them on first push, or you can pre-create them to configure visibility):
+   - `<DOCKERHUB_USERNAME>/labelweb-frontend`
+   - `<DOCKERHUB_USERNAME>/labelweb-backend`
+   - `<DOCKERHUB_USERNAME>/labelweb-ai-service`
+
+### 2. How `publish.yml` Works
+
+- **CI Gate on `main`:** Automatic builds run via `workflow_run` only after the `CI` workflow completes with `success` on the `main` branch.
+- **Manual & Release Triggers:**
+  - **GitHub Release:** Publishing a GitHub Release (`release: published`) for a commit on `main` that already passed `CI` triggers `publish.yml`.
+  - **Manual Run (`workflow_dispatch`):** From **Actions → Publish Docker Images → Run workflow** on `main` (or a `v*` tag on `main`), you can optionally specify:
+    - `release_version`: SemVer tag such as `v1.0.0`.
+    - `services`: `auto` (changed services only), `all`, `frontend`, `backend`, or `ai-service`.
+- **Change Detection & Failure Recovery:** In `auto` mode, `publish.yml` compares the target commit against the last successful full (`auto`/`all`) publish run on `main`. Only changed services (excluding test-only changes under `*/tests/`, `frontend/test-results/`, and `frontend/playwright-report/`) are rebuilt. If it is the first publish, git history was reset, the previous publish failed, or `:latest` is missing on Docker Hub, all affected services are built automatically.
+- **Buildx & Cache Optimization:** Images are built for `linux/amd64` with Docker Buildx and per-service GitHub Actions layer caches (`type=gha,scope=<service>`), speeding up rebuilds—especially the CUDA/PyTorch `ai-service` image.
+- **Image Hygiene:** `.dockerignore` excludes `.env*`, tests, local data directories, and model checkpoints (`.pth`, `.pt`, `.onnx`, `.h5`, `.keras`, `.bin`).
+
+### 3. Version Management and Tagging Policy
+
+| Tag | When Applied | Mutable | Notes |
+| --- | --- | --- | --- |
+| `sha-<short7>` | Every published build | No | Traceable to exact Git commit SHA (first 7 characters). |
+| `vX.Y.Z` (or `vX.Y.Z-rc.1`) | GitHub Release or `release_version` input | **No** | Workflow checks Docker Hub before building/promoting and aborts if the tag already exists. |
+| `latest` | Non-prerelease publish on `main` HEAD | Yes | Never updated for prereleases (`-alpha`, `-rc.1`, etc.) or older commits. |
+
+When creating a version release (e.g. `v1.0.0`) on a commit whose services were not modified since the last publish, `publish.yml` promotes the existing Docker Hub manifest with `docker buildx imagetools create` instead of rebuilding unchanged services from scratch.
+
+### 4. Running Prebuilt Images (`docker-compose.prod.yml`)
+
+`docker-compose.prod.yml` preserves the exact service names, ports, internal networking, healthchecks, GPU reservation config, `backend/.env` integration, and volume mounts (`./mongo_data`, `./minio_data`, `./ai-service/models`) of `docker-compose.yml`, while pulling prebuilt images from Docker Hub.
+
+1. Ensure `.env` and `backend/.env` exist and preserve your existing database/MinIO credentials.
+2. Add Docker Hub settings to `.env` (see `.env.example`):
+
+```dotenv
+DOCKERHUB_USERNAME=your-dockerhub-username
+IMAGE_TAG=latest
+# Optional for NVIDIA GPU hosts:
+# LABELWEB_DEVICE=gpu
+```
+
+3. Pull and start the production stack:
+
+```bash
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+```
+
+To pin an immutable release tag instead of `latest`, set `IMAGE_TAG=v1.0.0` in `.env` (or pass it in your shell before running `pull` and `up -d`).
+
+### 5. Manual Rollback
+
+- **Full-stack rollback** (e.g. back to `v1.0.0` or a commit SHA):
+
+```bash
+IMAGE_TAG=v1.0.0 docker compose -f docker-compose.prod.yml pull
+IMAGE_TAG=v1.0.0 docker compose -f docker-compose.prod.yml up -d
+```
+
+  *(Or update `IMAGE_TAG=v1.0.0` in `.env` and run `docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d`.)*
+
+- **Single-service rollback** (e.g. revert only `frontend` to `sha-0126a6f` while keeping `IMAGE_TAG=v1.0.0` for `backend` and `ai-service`):
+
+```bash
+FRONTEND_IMAGE_TAG=sha-0126a6f docker compose -f docker-compose.prod.yml pull frontend
+FRONTEND_IMAGE_TAG=sha-0126a6f docker compose -f docker-compose.prod.yml up -d frontend
+```
+
+  Supported per-service overrides: `FRONTEND_IMAGE_TAG`, `BACKEND_IMAGE_TAG`, and `AI_SERVICE_IMAGE_TAG`.
+
+- **Verify after rollback:**
+
+```bash
+docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml logs --tail=50
 ```
 
 ## Security Notes

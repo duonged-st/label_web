@@ -1,0 +1,490 @@
+name: Publish Docker Images
+
+run-name: >-
+  Publish Docker Images [${{ github.event_name == 'workflow_run' && 'auto' || (github.event_name == 'release' && 'release' || (inputs.services || 'auto')) }}] (${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }})
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional SemVer release tag (e.g. v1.0.0). Leave empty for commit SHA + latest only."
+        required: false
+        type: string
+        default: ""
+      services:
+        description: "Services to build and push"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - all
+          - frontend
+          - backend
+          - ai-service
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: publish-docker-images
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan image publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'release' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+      )
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      tag_latest: ${{ steps.resolve.outputs.tag_latest }}
+      build_services: ${{ steps.detect.outputs.build_services }}
+      has_builds: ${{ steps.detect.outputs.has_builds }}
+      promote_services: ${{ steps.detect.outputs.promote_services }}
+      has_promotes: ${{ steps.detect.outputs.has_promotes }}
+      skipped_services: ${{ steps.detect.outputs.skipped_services }}
+    steps:
+      - name: Validate Docker Hub secrets
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN repository secret."
+            exit 1
+          fi
+
+      - name: Resolve target commit, CI status, and release metadata
+        id: resolve
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+
+            const targetSha = context.eventName === 'workflow_run'
+              ? context.payload.workflow_run.head_sha
+              : context.sha;
+            const shortSha = targetSha.slice(0, 7);
+
+            let rawVersion = '';
+            if (context.eventName === 'release') {
+              rawVersion = context.payload.release?.tag_name || '';
+            } else if (context.eventName === 'workflow_dispatch') {
+              rawVersion = (context.payload.inputs?.release_version || '').trim();
+            }
+
+            let releaseVersion = '';
+            if (rawVersion) {
+              const match = rawVersion.match(/^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$/);
+              if (!match) {
+                core.setFailed(`Invalid release_version "${rawVersion}". Expected SemVer such as v1.0.0 or 1.0.0.`);
+                return;
+              }
+              releaseVersion = `v${match[1]}`;
+            }
+
+            const isPrerelease = Boolean(context.payload.release?.prerelease) || releaseVersion.includes('-');
+
+            let requestedServices = 'auto';
+            if (context.eventName === 'workflow_dispatch') {
+              requestedServices = (context.payload.inputs?.services || 'auto').trim() || 'auto';
+            }
+
+            const { data: mainBranch } = await github.rest.repos.getBranch({
+              owner,
+              repo,
+              branch: 'main',
+            });
+            const mainHeadSha = mainBranch.commit.sha;
+
+            if (context.eventName === 'workflow_dispatch' || context.eventName === 'release') {
+              if (
+                context.eventName === 'workflow_dispatch' &&
+                context.ref !== 'refs/heads/main' &&
+                !context.ref.startsWith('refs/tags/v')
+              ) {
+                core.setFailed(`Manual publish is only allowed from main or a release tag (got ${context.ref}).`);
+                return;
+              }
+
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${targetSha}...${mainHeadSha}`,
+              });
+              if (cmp.status !== 'identical' && cmp.status !== 'ahead') {
+                core.setFailed(`Commit ${targetSha} is not on the main branch (compare status: ${cmp.status}).`);
+                return;
+              }
+
+              const { data: ciRuns } = await github.rest.actions.listWorkflowRuns({
+                owner,
+                repo,
+                workflow_id: 'ci.yml',
+                head_sha: targetSha,
+                per_page: 20,
+              });
+              const ciPassed = ciRuns.workflow_runs.some(
+                (run) => run.status === 'completed' && run.conclusion === 'success'
+              );
+              if (!ciPassed) {
+                core.setFailed(`CI workflow has not succeeded for commit ${targetSha}.`);
+                return;
+              }
+            }
+
+            const isMainHead = targetSha === mainHeadSha;
+            const tagLatest = !isPrerelease && isMainHead;
+
+            let baseSha = '';
+            const { data: publishRuns } = await github.rest.actions.listWorkflowRuns({
+              owner,
+              repo,
+              workflow_id: 'publish.yml',
+              status: 'success',
+              per_page: 50,
+            });
+            for (const run of publishRuns.workflow_runs) {
+              if (run.id === context.runId) continue;
+              const titleMatch = (run.display_title || '').match(/\[(auto|all)\]\s*\(([0-9a-f]{40})\)/);
+              if (titleMatch) {
+                baseSha = titleMatch[2];
+                break;
+              }
+            }
+
+            core.setOutput('target_sha', targetSha);
+            core.setOutput('short_sha', shortSha);
+            core.setOutput('base_sha', baseSha);
+            core.setOutput('release_version', releaseVersion);
+            core.setOutput('tag_latest', tagLatest ? 'true' : 'false');
+            core.setOutput('is_main_head', isMainHead ? 'true' : 'false');
+            core.setOutput('requested_services', requestedServices);
+
+      - name: Checkout target commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.resolve.outputs.target_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Detect changed services and existing images
+        id: detect
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          SHORT_SHA: ${{ steps.resolve.outputs.short_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.release_version }}
+          IS_MAIN_HEAD: ${{ steps.resolve.outputs.is_main_head }}
+          REQUESTED_SERVICES: ${{ steps.resolve.outputs.requested_services }}
+        run: |
+          set -euo pipefail
+
+          NAMESPACE="${DOCKERHUB_USERNAME,,}"
+          SERVICES=("frontend" "backend" "ai-service")
+
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            for svc in "${SERVICES[@]}"; do
+              if docker buildx imagetools inspect "${NAMESPACE}/labelweb-${svc}:${RELEASE_VERSION}" >/dev/null 2>&1; then
+                echo "::error::Image tag ${NAMESPACE}/labelweb-${svc}:${RELEASE_VERSION} already exists on Docker Hub. Release version tags cannot be overwritten."
+                exit 1
+              fi
+            done
+          fi
+
+          force_all_on_auto="false"
+          changed_files=""
+          if [[ -z "$BASE_SHA" ]]; then
+            force_all_on_auto="true"
+            echo "No previous full publish found; treating all services as changed."
+          elif ! git merge-base --is-ancestor "$BASE_SHA" "$TARGET_SHA"; then
+            force_all_on_auto="true"
+            echo "Previous base SHA ${BASE_SHA} is not an ancestor of ${TARGET_SHA}; treating all services as changed."
+          else
+            changed_files="$(git diff --name-only "$BASE_SHA" "$TARGET_SHA")"
+            echo "Diffing ${BASE_SHA}..${TARGET_SHA}:"
+            echo "$changed_files"
+          fi
+
+          is_service_changed() {
+            local svc="$1"
+            if [[ -z "$changed_files" ]]; then
+              return 1
+            fi
+            printf '%s\n' "$changed_files" | awk -v svc="$svc" '
+              $0 ~ ("^" svc "/") && $0 !~ ("^" svc "/(tests|test-results|playwright-report)/") { found=1; exit }
+              END { exit(found ? 0 : 1) }
+            '
+          }
+
+          build_list=()
+          promote_list=()
+          skipped_list=()
+
+          for svc in "${SERVICES[@]}"; do
+            image="${NAMESPACE}/labelweb-${svc}"
+
+            has_sha="false"
+            if docker buildx imagetools inspect "${image}:sha-${SHORT_SHA}" >/dev/null 2>&1; then
+              has_sha="true"
+            fi
+
+            has_latest="false"
+            if docker buildx imagetools inspect "${image}:latest" >/dev/null 2>&1; then
+              has_latest="true"
+            fi
+
+            if [[ "$REQUESTED_SERVICES" == "all" ]]; then
+              build_list+=("$svc")
+            elif [[ "$REQUESTED_SERVICES" == "$svc" ]]; then
+              build_list+=("$svc")
+            elif [[ "$REQUESTED_SERVICES" != "auto" ]]; then
+              if [[ -n "$RELEASE_VERSION" ]]; then
+                if [[ "$has_sha" == "true" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                elif [[ "$IS_MAIN_HEAD" == "true" && "$has_latest" == "true" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
+                else
+                  build_list+=("$svc")
+                fi
+              else
+                skipped_list+=("$svc")
+              fi
+            else
+              if [[ "$IS_MAIN_HEAD" != "true" ]]; then
+                if [[ "$has_sha" == "true" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                else
+                  build_list+=("$svc")
+                fi
+              else
+                if [[ -n "$RELEASE_VERSION" && "$has_sha" == "true" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                elif [[ "$force_all_on_auto" == "true" ]] || is_service_changed "$svc" || [[ "$has_latest" != "true" ]]; then
+                  build_list+=("$svc")
+                elif [[ -n "$RELEASE_VERSION" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
+                else
+                  skipped_list+=("$svc")
+                fi
+              fi
+            fi
+          done
+
+          if [[ ${#build_list[@]} -gt 0 ]]; then
+            build_json="$(printf '%s\n' "${build_list[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+            has_builds="true"
+          else
+            build_json="[]"
+            has_builds="false"
+          fi
+
+          if [[ ${#promote_list[@]} -gt 0 ]]; then
+            promote_json="$(printf '%s\n' "${promote_list[@]}" | jq -sc '.')"
+            has_promotes="true"
+          else
+            promote_json="[]"
+            has_promotes="false"
+          fi
+
+          if [[ ${#skipped_list[@]} -gt 0 ]]; then
+            skipped_json="$(printf '%s\n' "${skipped_list[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          else
+            skipped_json="[]"
+          fi
+
+          {
+            echo "build_services=${build_json}"
+            echo "has_builds=${has_builds}"
+            echo "promote_services=${promote_json}"
+            echo "has_promotes=${has_promotes}"
+            echo "skipped_services=${skipped_json}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "build_services=${build_json}"
+          echo "promote_services=${promote_json}"
+          echo "skipped_services=${skipped_json}"
+
+  build-and-push:
+    name: Build & Push (${{ matrix.service }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.has_builds == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.plan.outputs.build_services) }}
+    steps:
+      - name: Free runner disk space for AI Service GPU build
+        if: ${{ matrix.service == 'ai-service' }}
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout target commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.target_sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/labelweb-${{ matrix.service }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=sha-${{ needs.plan.outputs.short_sha }}
+            type=raw,value=${{ needs.plan.outputs.release_version }},enable=${{ needs.plan.outputs.release_version != '' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.tag_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.plan.outputs.target_sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./${{ matrix.service }}
+          file: ./${{ matrix.service }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }},ignore-error=true
+          provenance: false
+
+  promote-release:
+    name: Promote Release (${{ matrix.service }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.has_promotes == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.promote_services) }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Promote existing image tags without rebuilding
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          SERVICE: ${{ matrix.service }}
+          SOURCE_TAG: ${{ matrix.source_tag }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          TAG_LATEST: ${{ needs.plan.outputs.tag_latest }}
+        run: |
+          set -euo pipefail
+
+          NAMESPACE="${DOCKERHUB_USERNAME,,}"
+          IMAGE="${NAMESPACE}/labelweb-${SERVICE}"
+
+          if [[ -n "$RELEASE_VERSION" ]] && docker buildx imagetools inspect "${IMAGE}:${RELEASE_VERSION}" >/dev/null 2>&1; then
+            echo "::error::Image tag ${IMAGE}:${RELEASE_VERSION} already exists on Docker Hub. Refusing to overwrite."
+            exit 1
+          fi
+
+          TAG_ARGS=()
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:${RELEASE_VERSION}")
+          fi
+          if [[ "$SOURCE_TAG" != "sha-${SHORT_SHA}" ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:sha-${SHORT_SHA}")
+          fi
+          if [[ "$TAG_LATEST" == "true" && "$SOURCE_TAG" != "latest" ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:latest")
+          fi
+
+          if [[ ${#TAG_ARGS[@]} -eq 0 ]]; then
+            echo "No new tags required for ${IMAGE} (source ${SOURCE_TAG})."
+            exit 0
+          fi
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${IMAGE}:${SOURCE_TAG}"
+
+  summary:
+    name: Publish summary
+    needs: [plan, build-and-push, promote-release]
+    if: >-
+      needs.plan.result == 'success' &&
+      (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') &&
+      (needs.promote-release.result == 'success' || needs.promote-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write workflow summary
+        shell: bash
+        env:
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          TAG_LATEST: ${{ needs.plan.outputs.tag_latest }}
+          BUILD_SERVICES: ${{ needs.plan.outputs.build_services }}
+          PROMOTE_SERVICES: ${{ needs.plan.outputs.promote_services }}
+          SKIPPED_SERVICES: ${{ needs.plan.outputs.skipped_services }}
+        run: |
+          {
+            echo "## LabelWeb Docker Image Publish Summary"
+            echo ""
+            echo "- **Target commit:** \`${TARGET_SHA}\` (tag \`sha-${SHORT_SHA}\`)"
+            echo "- **Base commit:** \`${BASE_SHA:-none (first publish or history reset)}\`"
+            echo "- **Release version:** \`${RELEASE_VERSION:-none}\`"
+            echo "- **Updated \`latest\`:** \`${TAG_LATEST}\`"
+            echo "- **Built services:** \`${BUILD_SERVICES}\`"
+            echo "- **Promoted services:** \`${PROMOTE_SERVICES}\`"
+            echo "- **Skipped services:** \`${SKIPPED_SERVICES}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
