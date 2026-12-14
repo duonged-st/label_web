@@ -85,6 +85,8 @@ Code kiến trúc được lấy từ repo MedSAM đã clone, commit d71e8a1a99a
 
 Đặt trọng số chính thức medsam_vit_b.pth trong ai-service/models/ trước khi chạy. Compose gắn thư mục này chỉ đọc tại /models. Trọng số được tác giả công bố tại https://zenodo.org/records/10689643, MD5 3bb6db55bd0c9ca30b61248bca72f8d6. File trọng số được bỏ qua khi commit và build Docker.
 
-Docker cần truy cập được một GPU NVIDIA hỗ trợ CUDA 12.6. Khi ai-service khởi động, MedSAM được nạp lên GPU với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. Đặc trưng của ảnh gần nhất được giữ trên GPU để dùng lại khi đổi Box. API health báo trạng thái nạp và thiết bị của MedSAM. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
+Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. Đặc trưng của ảnh gần nhất được giữ trên cùng thiết bị với model để dùng lại khi đổi Box. API health báo trạng thái nạp và thiết bị của MedSAM qua `medsam.device`. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
 
 Build bằng docker compose build ai-service backend frontend, sau đó docker compose up -d --no-build. Bản triển khai này thay SLIC bằng MedSAM và sử dụng 5 container.
+
+Compose mặc định chạy AI service bằng CPU. Nếu Docker đã được cấu hình để cấp GPU NVIDIA hỗ trợ CUDA 12.6, đặt `$env:LABELWEB_DEVICE = "gpu"` trong PowerShell rồi chạy `docker compose up -d --no-build`. Với Bash, dùng `LABELWEB_DEVICE=gpu docker compose up -d --no-build`. Đặt `LABELWEB_DEVICE=cpu` để khởi động lại ở chế độ CPU.
