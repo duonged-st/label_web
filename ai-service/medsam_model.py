@@ -1,13 +1,5 @@
-"""Box inference adapted from bowang-lab/MedSAM/MedSAM_Inference.py.
-
-The original RGB conversion, 1024 resize, normalization, prompt scaling,
-sigmoid, bilinear upsampling and 0.5 threshold are preserved.
-Adapted for the web API, a single-image embedding cache and row-based RLE.
-See medsam_vendor/NOTICE and LICENSE.
-"""
 import hashlib
 import time
-
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -17,8 +9,10 @@ from medsam_vendor import build_sam_vit_b
 
 
 class MedSAM:
-    def __init__(self, checkpoint):
-        self.device = torch.device("cuda:0")
+    def __init__(self, checkpoint, device=None):
+        if device is None:
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
         self.model = build_sam_vit_b(checkpoint=checkpoint).to(self.device).eval()
         self.embedding_key = None
         self.embedding = None
