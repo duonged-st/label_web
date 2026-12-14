@@ -1,5 +1,5 @@
-import React from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, Outlet } from 'react-router-dom';
+import { clearAuthImageCache } from '../utils/authImage';
 function parseJwt(token) {
   try {
     const base64 = token.split('.')[1];
@@ -18,7 +18,7 @@ function isTokenExpired(payload) {
   return now >= payload.exp;
 }
 
-export default function ProtectedRoute({ children, adminOnly = false }) {
+export default function ProtectedRoutes({ adminOnly = false, reviewOnly = false }) {
   const token = localStorage.getItem('token');
   if (!token) {
     return <Navigate to="/login" replace />;
@@ -29,14 +29,15 @@ export default function ProtectedRoute({ children, adminOnly = false }) {
     localStorage.removeItem('token');
     localStorage.removeItem('userRole');
     localStorage.removeItem('user');
+    clearAuthImageCache();
     return <Navigate to="/login" replace />;
   }
   
-  if (adminOnly) {
+  if (adminOnly || reviewOnly) {
     const roleFromToken = String(payload.role || 'user').toLowerCase();
-    if (roleFromToken !== 'admin') {
+    if (roleFromToken !== 'admin' && !(reviewOnly && roleFromToken === 'reviewer')) {
       return <Navigate to="/labeling" replace />;
     }
   }
-  return children;
+  return <Outlet />;
 }

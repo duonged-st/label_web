@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Navigation from '../components/Navigation';
 import { Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
+import { toast } from '../utils/toast';
 
 export default function UserManagement() {
   const [users, setUsers] = useState([]);
@@ -16,6 +17,7 @@ export default function UserManagement() {
   const [formEmail, setFormEmail] = useState('');
   const [formRole, setFormRole] = useState('user');
   const [formDatasets, setFormDatasets] = useState([]);
+  const [deletingUserId, setDeletingUserId] = useState(null);
 
   useEffect(() => {
     fetchData();
@@ -23,8 +25,10 @@ export default function UserManagement() {
 
   const fetchData = async () => {
     setIsLoading(true);
+
     try {
       const token = localStorage.getItem('token');
+
       const headers = { 'Authorization': `Bearer ${token}` };
 
       const [usersRes, projectsRes] = await Promise.all([
@@ -37,6 +41,7 @@ export default function UserManagement() {
     } catch (error) {
       console.error('Lỗi lấy dữ liệu:', error);
     } finally {
+      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
@@ -73,19 +78,23 @@ export default function UserManagement() {
   };
 
   const handleSave = async () => {
+    let toastId = null;
     if (isAddingNew && (!formUsername.trim() || !formPassword.trim())) {
-      alert('Vui lòng nhập tên đăng nhập và mật khẩu!');
+      toast.warning('Vui lòng nhập tên đăng nhập và mật khẩu!');
       return;
     }
 
     setIsLoading(true);
+
     try {
       const token = localStorage.getItem('token');
+
       const headers = { 
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${token}` 
       };
 
+      toastId = toast.loading(isAddingNew ? 'Đang tạo tài khoản...' : 'Đang cập nhật người dùng...');
       if (isAddingNew) {
         const response = await fetch('/api/users', {
           method: 'POST',
@@ -100,12 +109,12 @@ export default function UserManagement() {
         });
 
         if (response.ok) {
-          alert('Thêm người dùng mới thành công!');
+          toast.update(toastId, { type: 'success', message: 'Thêm người dùng mới thành công!' });
           fetchData();
           handleCloseModal();
         } else {
           const data = await response.json();
-          alert(`Lỗi: ${data.message}`);
+          toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
         }
 
       } else if (editingUser) {
@@ -116,26 +125,30 @@ export default function UserManagement() {
         });
 
         if (response.ok) {
-          alert('Cập nhật người dùng thành công!');
+          toast.update(toastId, { type: 'success', message: 'Cập nhật người dùng thành công!' });
           fetchData();
           handleCloseModal();
         } else {
           const data = await response.json();
-          alert(`Lỗi: ${data.message}`);
+          toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
         }
       }
     } catch (error) {
       console.error('Lỗi khi lưu:', error);
-      alert('Có lỗi xảy ra!');
+      toast.update(toastId, { type: 'error', message: 'Có lỗi xảy ra!' });
     } finally {
+      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
 
   const handleDeleteUser = async (userId) => {
     if (!window.confirm('Bạn có chắc chắn muốn xóa người dùng này khỏi hệ thống? Hành động này không thể hoàn tác!')) return;
+    setDeletingUserId(userId);
+    const toastId = toast.loading('Đang xóa người dùng...');
 
     setIsLoading(true);
+
     try {
       const token = localStorage.getItem('token');
       const response = await fetch(`/api/users/${userId}`, {
@@ -144,15 +157,17 @@ export default function UserManagement() {
       });
 
       if (response.ok) {
-        alert('Đã xóa người dùng thành công!');
+        toast.update(toastId, { type: 'success', message: 'Đã xóa người dùng thành công!' });
         fetchData();
       } else {
         const data = await response.json();
-        alert(`Lỗi: ${data.message}`);
+        toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
       }
     } catch (error) {
       console.error('Lỗi xóa user:', error);
+      toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến máy chủ!' });
     } finally {
+      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
@@ -161,7 +176,7 @@ export default function UserManagement() {
     <div className="flex min-h-screen bg-gray-50">
       <Navigation />
 
-      <main className="flex-1 p-6">
+      <main className="flex-1 p-6 animate-fade-in">
         <div className="flex justify-between items-center mb-6">
           <div>
             <h1 className="text-2xl font-bold flex items-center gap-2">
@@ -206,7 +221,7 @@ export default function UserManagement() {
                     <span className={`px-2 py-1 rounded text-xs font-medium ${
                       String(user.role || 'user').toLowerCase() === 'admin' ? 'bg-purple-100 text-purple-700' : 'bg-gray-100 text-gray-700'
                     }`}>
-                      {String(user.role || 'user').toLowerCase() === 'admin' ? 'Admin' : 'User'}
+                      {{ admin: 'Admin', reviewer: 'Reviewer', user: 'User' }[user.role] || 'User'}
                     </span>
                   </td>
                   <td className="px-4 py-3 text-sm text-gray-600">
@@ -232,10 +247,11 @@ export default function UserManagement() {
                       </button>
                       <button
                         onClick={() => handleDeleteUser(user._id)}
+                        disabled={deletingUserId === user._id}
                         className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
                         title="Xóa người dùng"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        {deletingUserId === user._id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                       </button>
                     </div>
                   </td>
@@ -249,7 +265,7 @@ export default function UserManagement() {
       {/* Modal Thêm / Sửa */}
       {showModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 backdrop-blur-sm">
-          <div className="bg-white rounded-lg p-6 w-full max-w-md shadow-xl border border-gray-100">
+          <div className="bg-white rounded-lg p-6 w-full max-w-md shadow-xl border border-gray-100 animate-scale-in">
             <div className="flex justify-between items-center mb-5 pb-3 border-b border-gray-100">
               <h2 className="text-xl font-bold text-gray-800">
                 {isAddingNew ? 'Thêm người dùng mới' : 'Sửa quyền truy cập'}
@@ -296,6 +312,7 @@ export default function UserManagement() {
                   className="w-full px-3 py-2 border border-gray-300 rounded focus:border-blue-500 outline-none"
                 >
                   <option value="user">User (Chỉ thao tác)</option>
+                  <option value="reviewer">Reviewer (Duyệt trong phần ảnh được cấp quyền)</option>
                   <option value="admin">Admin (Quản lý toàn quyền)</option>
                 </select>
               </div>

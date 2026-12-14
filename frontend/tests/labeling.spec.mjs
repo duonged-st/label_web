@@ -1,0 +1,107 @@
+import { expect, test } from '@playwright/test';
+
+const classes = [{ id: 1, name: 'A1', color: '#2563eb', active: true }];
+const image = { _id: 'scan', projectId: 'demo', filename: 'scan.png' };
+const raters = ['alice', 'bob', 'carol'];
+const annotations = raters.map((userId, i) => ({
+  userId, username: userId, imageId: image._id, projectId: image.projectId, classes,
+  revision: 1, annotationState: 'annotated', width: 256, height: 256,
+  maskPixelCount: 6400, maskClassIds: [1],
+  regions: [{
+    id: 'region', classId: 1, type: 'polygon', visible: true, strokes: [],
+    points: [[80,80], [160,80], [160,160], [80,160]].map(([x, y]) => ({ x: x + i * 10, y }))
+  }]
+}));
+
+async function mockApp(page) {
+  const requests = [];
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    const token = btoa(JSON.stringify({ userId: 'user', role: 'admin', exp: Date.now() / 1000 + 3600 }));
+    localStorage.setItem('token', 'mock.' + token + '.mock');
+    localStorage.setItem('userRole', 'admin');
+    localStorage.setItem('user', JSON.stringify({ username: 'reviewer', role: 'admin' }));
+  });
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    requests.push(path);
+    if (path.endsWith('/file') || path.includes('/thumbnail')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#999"/></svg>'
+      });
+    }
+    let json = {};
+    if (path === '/api/projects') json = [{ _id: 'demo', name: 'Demo', labels: ['A1'] }];
+    if (path.endsWith('/shuffle-seed')) json = { shuffleSeed: 'test' };
+    if (path === '/api/images') json = { images: [{ ...image, status: 'Chưa gán', finalLabels: [] }] };
+    if (path === '/api/segmentation/review/projects/demo') {
+      json = { classes, images: [{ ...image, raterIds: raters, reviewStatus: 'pending', snapshot: 's' }] };
+    }
+    if (path === '/api/segmentation/review/images/scan') {
+      json = req.method() === 'PUT'
+        ? { status: req.postDataJSON().status, snapshot: 's', version: 1 }
+        : { classes, imageId: image._id, annotations, review: { status: 'pending', snapshot: 's', version: 0 } };
+    }
+    if (path.endsWith('/final-mask/draft')) json = { draftFinalMask: { version: 1, status: 'draft' } };
+    return route.fulfill({ json });
+  });
+  return { requests, errors };
+}
+
+test('Classification saves the selected label without calling Segmentation', async ({ page }) => {
+  const { requests, errors } = await mockApp(page);
+  await page.goto('/labeling?project=demo');
+  await expect(page.locator('#tab-classification')).toHaveAttribute('aria-selected', 'true');
+  await page.getByText('A1', { exact: true }).first().click();
+  const save = page.waitForRequest(req => req.url().endsWith('/api/evaluate') && req.method() === 'POST');
+  await page.getByRole('button', { name: 'Lưu & ảnh tiếp' }).click();
+  expect((await save).postDataJSON()).toEqual({ projectId: 'demo', imageId: 'scan', finalLabels: ['A1'] });
+  await expect(page.getByText(/Đã lưu.*A1/).first()).toBeVisible();
+  expect(requests.filter(path => path.startsWith('/api/segmentation'))).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+async function openReview(page) {
+  const { errors } = await mockApp(page);
+  await page.goto('/segmentation-review?project=demo');
+  await expect(page.getByRole('button', { name: 'Chồng mask' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('2 vùng bất đồng', { exact: true })).toBeVisible();
+  return errors;
+}
+
+test('Hiding a mask changes the overlay but keeps all votes on approval', async ({ page }) => {
+  const errors = await openReview(page);
+  const canvas = page.getByTestId('review-viewport');
+  await expect(canvas.locator('canvas').nth(1)).toBeVisible();
+  await canvas.hover();
+  await expect(page.getByText('3/3 người', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Ẩn mask carol' }).click();
+  await expect(page.getByText(/Đang hiện 2\/3/)).toBeVisible();
+  await canvas.hover();
+  await expect(page.getByText('2/2 người', { exact: false })).toBeVisible();
+  const save = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/review/images/scan'));
+  await page.getByRole('button', { name: 'Duyệt', exact: true }).click();
+  expect((await save).postDataJSON()).toMatchObject({
+    status: 'approved', raterIds: raters, snapshot: 's', version: 0, sourceType: 'consensus'
+  });
+  expect(errors).toEqual([]);
+});
+
+test('Empty selection blocks approval and drafts use only checked voters', async ({ page }) => {
+  const errors = await openReview(page);
+  await page.getByRole('button', { name: 'Bỏ chọn' }).click();
+  await expect(page.getByRole('button', { name: 'Duyệt', exact: true })).toBeDisabled();
+  await page.getByLabel('Tính phiếu alice').check();
+  await page.getByLabel('Tính phiếu bob').check();
+  const save = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/final-mask/draft'));
+  await page.getByRole('button', { name: 'Lưu nháp' }).click();
+  const body = (await save).postDataJSON();
+  expect(body.raterIds).toEqual(['alice', 'bob']);
+  expect(body.regions).toHaveLength(1);
+  await expect(page.getByText('Nháp v1', { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});

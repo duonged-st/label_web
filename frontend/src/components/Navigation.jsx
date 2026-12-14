@@ -1,21 +1,55 @@
-import { Link, useLocation, useNavigate } from 'react-router-dom'; 
-import { LayoutDashboard, Images, Users, Tag, LogOut, BarChart3, Menu, X, Tags, Folders, BrainCircuit, ScanSearch } from 'lucide-react';
+import { Link, matchPath, useLocation, useNavigate } from 'react-router-dom';
+import { LayoutDashboard, Images, Users, Tag, LogOut, BarChart3, Menu, X, Tags, Folders, BrainCircuit, ScanSearch, ClipboardList, Upload, History, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { clearAuthImageCache } from '../utils/authImage';
+import { toast } from '../utils/toast';
 
 const menuItems = [
-  { icon: LayoutDashboard, label: 'Upload ảnh', path: '/dashboard', adminOnly: true },
+  { icon: LayoutDashboard, label: 'Tổng quan', path: '/overview' },
+  { icon: ClipboardList, label: 'Công việc của tôi', path: '/my-work' },
+  { icon: Upload, label: 'Upload ảnh', path: '/dashboard', adminOnly: true },
   { icon: Images, label: 'Quản lý ảnh', path: '/image-management' },
   { icon: Tag, label: 'Gán nhãn', path: '/labeling' },
-  { icon: ScanSearch, label: 'Duyệt Segmentation', path: '/segmentation-review', adminOnly: true },
+  { icon: ScanSearch, label: 'Duyệt Segmentation', path: '/segmentation-review', reviewOnly: true },
   { icon: Tags, label: 'Quản lý nhãn', path: '/label-management', adminOnly: true },
   { icon: Folders, label: 'Quản lý dự án', path: '/project-management', adminOnly: true },
   { icon: BrainCircuit, label: 'Quản lý model', path: '/model-management', adminOnly: true },
   { icon: Users, label: 'Quản lý người dùng', path: '/user-management', adminOnly: true },
+  { icon: History, label: 'Nhật ký hoạt động', path: '/activity', adminOnly: true },
   { icon: BarChart3, label: 'Thống kê', path: '/statistics', adminOnly: true },
 ];
-export default function Navigation() {
+
+const titleRoutes = [
+  { path: '/projects/:projectId', label: 'Không gian dự án' },
+  ...menuItems,
+  { path: '/login', label: 'Đăng nhập' },
+  { path: '/register', label: 'Đăng ký' },
+  { path: '/user-labeling-detail/:userId', label: 'Chi tiết gán nhãn' },
+];
+
+export function PageTitle() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const page = titleRoutes.find(({ path }) => matchPath(path, pathname));
+    const site = 'Web gán nhãn dữ liệu';
+    document.title = page ? `${page.label} | ${site}` : site;
+  }, [pathname]);
+  return null;
+}
+
+const sidebarKey = 'labelweb:sidebar:hidden';
+
+export default function Navigation({ compact: initiallyCompact = false }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const [preference, setPreference] = useState(() => sessionStorage.getItem(sidebarKey));
+  const compact = preference === null ? initiallyCompact : preference === '1';
+  const toggleSidebar = () => {
+    const next = compact ? '0' : '1';
+    setPreference(next);
+    sessionStorage.setItem(sidebarKey, next);
+  };
+  const toggleLabel = compact ? 'Mở rộng menu chính' : 'Thu gọn menu chính';
   const handleLogout = async () => {
     const token = localStorage.getItem('token');
     if (token) {
@@ -39,6 +73,8 @@ export default function Navigation() {
     localStorage.removeItem('token');
     localStorage.removeItem('userRole');
     localStorage.removeItem('user'); 
+    clearAuthImageCache();
+    toast.info('Đã đăng xuất.');
     navigate('/login');
   };
 
@@ -56,74 +92,73 @@ export default function Navigation() {
   });
   const currentRole = String(userInfo.role || localStorage.getItem('userRole') || '').toLowerCase();
 
-  useEffect(() => {
-    const handlePageUnload = () => {
-      const token = localStorage.getItem('token');
-      if (!token) return;
-
-      const payload = JSON.stringify({
-        event: 'BROWSER_CLOSE',
-        reason: 'page_unload',
-        token
-      });
-
-      const blob = new Blob([payload], { type: 'application/json' });
-      navigator.sendBeacon('/api/auth-activity', blob);
-    };
-
-    window.addEventListener('beforeunload', handlePageUnload);
-    return () => {
-      window.removeEventListener('beforeunload', handlePageUnload);
-    };
-  }, []);
-
   return (
     <>
       <button
         onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-        className="lg:hidden fixed top-4 left-4 z-50 p-2 bg-blue-600 text-white rounded"
+        aria-label="Menu chính"
+        aria-expanded={isMobileMenuOpen}
+        aria-controls="main-sidebar"
+        className={`lg:hidden fixed ${initiallyCompact ? 'top-1 left-1' : 'top-4 left-4'} z-50 p-2 bg-blue-600 text-white rounded`}
       >
         {isMobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
       </button>
 
-      <aside
-        className={`fixed lg:sticky top-0 left-0 h-screen w-64 bg-white border-r border-gray-200 flex flex-col transition-transform duration-300 z-40 ${
+      <div className="contents lg:block lg:sticky top-0 h-screen shrink-0 z-40">
+        <button
+          type="button"
+          aria-controls="main-sidebar"
+          aria-expanded={!compact}
+          aria-label={toggleLabel}
+          title={toggleLabel}
+          onClick={toggleSidebar}
+          className={`absolute hidden lg:flex z-50 items-center justify-center border border-gray-200 bg-white text-gray-600 shadow-sm hover:bg-blue-50 hover:text-blue-700 focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              compact ? '-right-3 top-2 w-6 h-6 rounded-full' : 'right-3 top-3 w-7 h-7 rounded-md'
+          }`}
+        >
+          {compact ? <ChevronRight size={17}/> : <ChevronLeft size={17}/>}
+        </button>
+        <aside
+        id="main-sidebar"
+        className={`fixed lg:static top-0 left-0 h-screen w-64 ${compact ? 'lg:w-16' : ''} bg-white border-r border-gray-200 flex flex-col transition-transform duration-300 z-40 ${
           isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        <div className="p-4 border-b border-gray-200 text-center">
-          <img src ="/logo-icon-transparent.png" alt="Logo" className="mx-auto mb-2 w-12 h-12" />
-          <h1 className="text-xs text-gray-800"> Web gán nhãn dữ liệu</h1>
+        <div className={`p-4 ${compact ? 'lg:p-2' : ''} border-b border-gray-200 text-center`}>
+          <img src="/logo-icon-transparent.png" alt="Logo" className={`mx-auto mb-2 w-12 h-12 ${compact ? 'lg:mb-0' : ''}`} />
+          <h1 className={`text-xs text-gray-800 ${compact ? 'lg:sr-only' : ''}`}> Web gán nhãn dữ liệu</h1>
         </div>
         <nav className="flex-1 overflow-y-auto p-2">
           {menuItems.map((item, index) => {
             const Icon = item.icon;
-            const isActive = location.pathname === item.path;
+            const isActive = location.pathname === item.path || (item.path === '/overview' && location.pathname.startsWith('/projects/'));
             if (item.adminOnly && currentRole !== 'admin') return null;
+            if (item.reviewOnly && !['admin', 'reviewer'].includes(currentRole)) return null;
             return (
               <Link
                 key={`${item.label}-${index}`}
                 to={item.path}
+                title={compact ? item.label : undefined}
                 onClick={() => setIsMobileMenuOpen(false)}
-                className={`flex items-center gap-3 px-3 py-2 rounded mb-1 text-sm font-medium ${
+                className={`flex items-center gap-3 px-3 py-2 rounded-md mb-1 text-sm font-medium transition-all duration-150 ${
                   isActive
                     ? 'bg-blue-100 text-blue-700'
                     : 'text-gray-700 hover:bg-gray-100'
                 }`}>
                 <Icon className="w-5 h-5" />
-                <span>{item.label}</span>
+                <span className={compact ? 'lg:sr-only' : ''}>{item.label}</span>
               </Link>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-gray-200 bg-gray-50">
-          <div className="flex items-center justify-between gap-2"> 
+        <div className={`p-4 border-t border-gray-200 bg-gray-50 ${compact ? 'lg:p-2' : ''}`}>
+          <div className={`flex items-center justify-between gap-2 ${compact ? 'lg:flex-col' : ''}`}>
             <div className="flex items-center gap-3 overflow-hidden">
-              <div className=" text-white rounded-full flex-shrink-0 flex items-center justify-center font-bold">
+              <div title={userInfo.username} className={`${compact ? 'lg:w-8 lg:h-8 lg:bg-slate-500' : ''} text-white rounded-full flex-shrink-0 flex items-center justify-center font-bold`}>
                 {userInfo.username.charAt(0).toUpperCase()}
               </div>
-              <div className="text-sm overflow-hidden">
+              <div className={`text-sm overflow-hidden ${compact ? 'lg:sr-only' : ''}`}>
                 <div className="font-bold text-gray-800 truncate">{userInfo.username}</div>
                 <div className="text-xs text-gray-500 uppercase tracking-wide">{userInfo.role}</div>
               </div>
@@ -138,7 +173,8 @@ export default function Navigation() {
             </button>
           </div>
         </div>
-      </aside>
+        </aside>
+      </div>
 
       {isMobileMenuOpen && (
         <div

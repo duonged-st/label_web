@@ -1,8 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { downloadCsv } from '../utils/api';
 import Navigation from '../components/Navigation';
+import AuthImage from '../components/AuthImage';
 import { ArrowLeft, Download, Loader2, Search } from 'lucide-react';
 import { getLabelStyleByPosition } from '../utils/labelStyle';
+import { toast } from '../utils/toast';
 
 export default function UserLabelingDetail() {
   const { userId } = useParams();
@@ -16,32 +19,15 @@ export default function UserLabelingDetail() {
   const [searchQuery, setSearchQuery] = useState('');
 
   const handleExportUserCSV = async () => {
+    const toastId = toast.loading('Đang xuất dữ liệu CSV...');
     try {
       setIsExporting(true);
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/export/user/${userId}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        alert(errorData.message || 'Lỗi khi xuất file CSV!');
-        return;
-      }
-
-      const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
       const safeName = String(data.userName || 'user').replace(/[^a-zA-Z0-9_-]/g, '_');
-      a.download = `User_${safeName}_Labeling.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadCsv(`user/${userId}`, `User_${safeName}_Labeling.csv`);
+      toast.update(toastId, { type: 'success', message: 'Đã xuất file CSV thành công!' });
     } catch (error) {
       console.error('Lỗi xuất CSV theo người dùng:', error);
-      alert('Không thể tải file lúc này!');
+      toast.update(toastId, { type: 'error', message: error.message || 'Không thể tải file lúc này!' });
     } finally {
       setIsExporting(false);
     }
@@ -62,11 +48,11 @@ export default function UserLabelingDetail() {
             evaluations: result.evaluations || []
           });
         } else {
-          alert('Không thể tải dữ liệu người dùng.');
+          toast.error('Không thể tải dữ liệu người dùng.');
         }
       } catch (error) {
         console.error('Lỗi tải chi tiết người dùng:', error);
-        alert('Lỗi kết nối đến server.');
+        toast.error('Lỗi kết nối đến server.');
       } finally {
         setIsLoading(false);
       }
@@ -98,7 +84,7 @@ export default function UserLabelingDetail() {
     <div className="flex min-h-screen bg-gray-50">
       <Navigation />
 
-      <main className="flex-1 p-6 overflow-y-auto">
+      <main className="flex-1 p-6 overflow-y-auto animate-fade-in">
       
         <div className="flex items-center justify-between gap-4 mb-6">
           <div className="flex items-center gap-4">
@@ -161,11 +147,12 @@ export default function UserLabelingDetail() {
               <div key={index} className="bg-white border border-gray-200 rounded overflow-hidden shadow-sm hover:shadow-md transition-shadow">
         
                 <div className="relative aspect-square bg-gray-100">
-                  <img
-                    src={evaluation.path}
+                  <AuthImage
+                    imageId={evaluation.imageId}
+                    variant="grid"
                     alt={evaluation.filename}
+                    lazy
                     className="w-full h-full object-cover"
-                    loading="lazy"
                   />
                 </div>
 
