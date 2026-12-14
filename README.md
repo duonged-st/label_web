@@ -29,9 +29,31 @@ Rebuild after changing the UI. On Windows with Edge installed, you can skip
 the Chromium download and set `$env:PW_CHANNEL = 'msedge'` in PowerShell
 before running `npm run test:e2e`.
 
-Backend tests exercise Express routes with simulated database and storage
-operations. Browser tests intercept API requests and use synthetic images.
-The suite runs without Docker, MongoDB, MinIO, MedSAM or a GPU.
+The commands above use simulated storage and browser API responses. They run
+without Docker or a GPU. The browser suite includes a failed save followed by
+a page reload and recovery of a brush stroke from IndexedDB.
+
+### MongoDB and MinIO integration
+
+The separate **MongoDB and MinIO integration** job runs on GitHub-hosted Linux
+runners. To run the same tests locally, start a local Docker engine configured
+for Linux containers, install the backend dependencies and run this command
+from the repository root.
+
+```sh
+npm --prefix backend run test:integration
+```
+
+The runner starts fresh standalone MongoDB and MinIO containers with random
+credentials, loopback ports and in-memory data directories. It loads Express
+routes directly, uses synthetic PNGs and never starts the application Compose
+stack or reads its environment files. Teardown stops only the containers
+created by that run. Docker caches the downloaded images for future runs.
+
+The tests verify upload and deletion, concurrent votes, project permissions,
+job review, annotation revisions and approved PNG/JSON exports. Some cases
+deliberately interrupt a write or delete and then check the actual records
+and objects. Messages prefixed with `Injected` in those cases are expected.
 
 ## Features
 

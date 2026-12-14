@@ -1,0 +1,354 @@
+const { before, after, test } = require('node:test');
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { createHash, randomUUID } = require('node:crypto');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const { startStorage, stopStorage } = require('./containers.cjs');
+
+const containers = [];
+let server, origin, png, storage;
+let Project, User, Image, Evaluation, Segmentation, FinalMask;
+let admin;
+
+before(async () => {
+  await startStorage(containers);
+  storage = require('../../config/minio');
+  Project = require('../../models/Project');
+  User = require('../../models/User');
+  Image = require('../../models/Image');
+  Evaluation = require('../../models/Evaluation');
+  Segmentation = require('../../models/Segmentation');
+  FinalMask = require('../../models/FinalMask');
+  const { verifyToken } = require('../../middleware/authmiddleware');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', verifyToken,
+    require('../../controllers/upload'), require('../../controllers/image'),
+    require('../../controllers/evaluate'), require('../../controllers/jobs'),
+    require('../../controllers/project'), require('../../controllers/segmentation'));
+  await Promise.all(Object.values(mongoose.models).map(model => model.init()));
+  server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  origin = 'http://127.0.0.1:' + server.address().port + '/api';
+  png = await require('sharp')({ create: { width: 6, height: 4, channels: 3, background: '#abc' } }).png().toBuffer();
+  admin = await actor('admin');
+});
+
+after(async () => {
+  try {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (storage) await require('../../workers/maskWorkerPool').shutdownMaskWorkerPool();
+  } finally {
+    try { await mongoose.disconnect(); } finally { stopStorage(containers); }
+  }
+});
+
+async function actor(role, projectId, partIds = ['1']) {
+  const user = await User.create({
+    username: randomUUID(), password: randomUUID(), role,
+    allowedProjects: projectId ? [projectId] : [],
+    projectPermissions: projectId ? [{ projectId, partIds }] : []
+  });
+  const id = String(user._id);
+  return { id, token: jwt.sign({ userId: id }, process.env.JWT_SECRET, { expiresIn: '5m' }) };
+}
+
+async function api(actor, method, path, body, expected = 200) {
+  const form = body instanceof FormData;
+  const response = await fetch(origin + path, {
+    method, signal: AbortSignal.timeout(30_000),
+    headers: { Authorization: 'Bearer ' + actor.token, ...(!form && { 'Content-Type': 'application/json' }) },
+    body: form ? body : JSON.stringify(body)
+  });
+  const data = response.headers.get('content-type')?.includes('application/json')
+    ? await response.json() : Buffer.from(await response.arrayBuffer());
+  assert.equal(response.status, expected, method + ' ' + path + ' ' + (data.message || ''));
+  return data;
+}
+
+async function newProject() {
+  return String((await Project.create({ name: randomUUID(), labels: ['A', 'B'], splitRatios: [100] }))._id);
+}
+
+function upload(projectId, count = 1, status = 200) {
+  const form = new FormData();
+  form.append('projectId', projectId);
+  for (let i = 0; i < count; i++) form.append('images', new Blob([png], { type: 'image/png' }), 'sample.png');
+  return api(admin, 'POST', '/upload', form, status);
+}
+
+async function fixture(count = 1) {
+  const projectId = await newProject();
+  const images = (await upload(projectId, count)).data;
+  const owner = await actor('user', projectId);
+  return { projectId, images, imageId: images[0]._id, owner };
+}
+
+async function objectKeys(bucket) {
+  const keys = [];
+  for await (const obj of storage.minioClient.listObjectsV2(bucket, '', true)) keys.push(obj.name);
+  return keys.sort();
+}
+
+function vote(user, projectId, imageId, label, expected) {
+  return api(user, 'POST', '/evaluate', { projectId, imageId, finalLabels: [label] }, expected);
+}
+
+function annotation(revision, classId = 1) {
+  return {
+    revision, width: 6, height: 4, annotationState: 'annotated',
+    regions: [{ id: 'poly', type: 'polygon', classId, strokes: [],
+      points: [{ x: 1, y: 1 }, { x: 4, y: 1 }, { x: 4, y: 3 }, { x: 1, y: 3 }] }]
+  };
+}
+
+test('Same filename uploads have separate objects and deleting one leaves the other readable', async () => {
+  const { images: [a, b], owner } = await fixture(2);
+  const rows = await Image.find({ _id: { $in: [a._id, b._id] } }).lean();
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => row.filename === 'sample.png'));
+  assert.notEqual(rows[0].storageKey, rows[1].storageKey);
+  assert.deepEqual(await api(owner, 'GET', '/images/' + a._id + '/file'), png);
+  await api(admin, 'DELETE', '/images/' + a._id);
+  assert.equal(await Image.exists({ _id: a._id }), null);
+  const keys = await objectKeys(storage.BUCKET_NAME);
+  for (const row of rows) assert.equal(keys.includes(row.storageKey), String(row._id) === b._id);
+  assert.deepEqual(await api(owner, 'GET', '/images/' + b._id + '/file'), png);
+});
+
+test('Failed batch after the first MongoDB insert rolls back records and MinIO objects', async t => {
+  const projectId = await newProject();
+  const keys = await objectKeys(storage.BUCKET_NAME);
+  const insert = Image.insertMany.bind(Image);
+  let partialCount;
+  const write = t.mock.method(Image, 'insertMany', async docs => {
+    await insert(docs.slice(0, 1));
+    partialCount = await Image.countDocuments({ projectId });
+    throw new Error('Injected failure after partial batch insert');
+  });
+  await upload(projectId, 2, 500);
+  assert.equal(write.mock.callCount(), 1);
+  assert.equal(partialCount, 1);
+  assert.equal(await Image.countDocuments({ projectId }), 0);
+  assert.deepEqual(await objectKeys(storage.BUCKET_NAME), keys);
+});
+
+test('MinIO deletion failure leaves image and labels intact for a safe retry', async t => {
+  const { projectId, imageId, owner } = await fixture();
+  await vote(owner, projectId, imageId, 'A');
+  const remove = t.mock.method(storage.minioClient, 'removeObject', async () => {
+    throw new Error('Injected storage interruption');
+  });
+  await api(admin, 'DELETE', '/images/' + imageId, undefined, 500);
+  remove.mock.restore();
+  assert.deepEqual(await api(owner, 'GET', '/images/' + imageId + '/file'), png);
+  assert.equal(await Evaluation.countDocuments({ imageId }), 1);
+  await api(admin, 'DELETE', '/images/' + imageId);
+  assert.equal(await Evaluation.countDocuments({ imageId }), 0);
+});
+
+test('Two simultaneous classification votes remain independent across edits and resets', async () => {
+  const { projectId, imageId, owner } = await fixture();
+  const other = await actor('user', projectId);
+  await Promise.all([vote(owner, projectId, imageId, 'A'), vote(other, projectId, imageId, 'B')]);
+  assert.equal(await Evaluation.countDocuments({ imageId }), 2);
+  assert.deepEqual((await Evaluation.findOne({ imageId, userId: owner.id }).lean()).finalLabels, ['A']);
+  await vote(owner, projectId, imageId, 'B');
+  assert.deepEqual((await Evaluation.findOne({ imageId, userId: owner.id }).lean()).finalLabels, ['B']);
+  await api(owner, 'DELETE', '/evaluate/' + imageId);
+  const left = await Evaluation.find({ imageId }).lean();
+  assert.equal(left.length, 1);
+  assert.equal(String(left[0].userId), other.id);
+  assert.deepEqual(left[0].finalLabels, ['B']);
+});
+
+test('Part assignment limits image downloads, classification and segmentation with an existing token', async () => {
+  const { projectId, images, owner } = await fixture(2);
+  await api(admin, 'PUT', '/projects/' + projectId, { splitPercent: 50 });
+  await api(admin, 'PUT', '/projects/' + projectId + '/access', { userId: owner.id, partIds: ['1'] });
+  const blocked = await Image.findOne({ projectId, partId: '2' }).lean();
+  const allowed = images.find(img => img._id !== String(blocked._id));
+  assert.deepEqual(await api(owner, 'GET', '/images/' + allowed._id + '/file'), png);
+  await api(owner, 'GET', '/images/' + blocked._id + '/file', undefined, 403);
+  await vote(owner, projectId, blocked._id, 'A', 403);
+  await api(owner, 'PUT', '/segmentation/images/' + blocked._id, annotation(0), 403);
+  assert.equal(await Evaluation.countDocuments({ projectId }), 0);
+  assert.equal(await Segmentation.countDocuments({ projectId }), 0);
+});
+
+test('Lost split acknowledgement restores original permissions and a successful retry splits the images', async t => {
+  const { projectId, imageId, owner } = await fixture(4);
+  const repo = require('../../services/project/projectRepository');
+  const save = repo.updateProjectById;
+  const interrupted = t.mock.method(repo, 'updateProjectById', async (...args) => {
+    await save(...args);
+    throw new Error('Injected disconnect after project write');
+  });
+  const path = '/projects/' + projectId;
+  await api(admin, 'PUT', path, { splitPercent: 50 }, 500);
+  interrupted.mock.restore();
+  assert.deepEqual((await Project.findById(projectId).lean()).splitRatios, [100]);
+  assert.equal(await Image.countDocuments({ projectId, partId: '1' }), 4);
+  assert.deepEqual(await api(owner, 'GET', '/images/' + imageId + '/file'), png);
+
+  await api(admin, 'PUT', path, { splitPercent: 50 });
+  assert.equal(await Image.countDocuments({ projectId, partId: '2' }), 2);
+  await api(owner, 'GET', '/images/' + imageId + '/file', undefined, 403);
+  await api(admin, 'PUT', path + '/access', { userId: owner.id, partIds: ['1'] });
+  const before = await Image.find({ projectId }).select('partId').sort('_id').lean();
+  const result = await api(admin, 'PUT', path, { splitPercent: 60 });
+  assert.equal(result.permissionsRevoked, false);
+  assert.deepEqual(await Image.find({ projectId }).select('partId').sort('_id').lean(), before);
+  const assigned = before.find(row => row.partId === '1');
+  assert.deepEqual(await api(owner, 'GET', '/images/' + assigned._id + '/file'), png);
+});
+
+test('A failed rollback blocks grants until the pending split is successfully retried', async t => {
+  const { projectId, imageId, owner } = await fixture(4);
+  const repo = require('../../services/project/projectRepository');
+  const save = repo.updateProjectById;
+  const interrupted = t.mock.method(repo, 'updateProjectById', async (...args) => {
+    await save(...args);
+    throw new Error('Injected disconnect before image reassignment');
+  });
+  const restore = t.mock.method(repo, 'restoreProjectSnapshot', async () => ({ confirmed: false }));
+  const path = '/projects/' + projectId;
+  await api(admin, 'PUT', path, { splitPercent: 50 }, 500);
+  interrupted.mock.restore();
+  restore.mock.restore();
+  assert.equal((await Project.findById(projectId).select('+splitPending')).splitPending, true);
+  await api(owner, 'GET', '/images/' + imageId + '/file', undefined, 403);
+  const grant = { userId: owner.id, partIds: ['1'] };
+  await api(admin, 'PUT', path + '/access', grant, 409);
+  await api(admin, 'PUT', path, { splitRatios: [50, 50] });
+  assert.equal(await Image.countDocuments({ projectId, partId: '1' }), 2);
+  assert.equal(await Image.countDocuments({ projectId, partId: '2' }), 2);
+  await api(admin, 'PUT', path + '/access', grant);
+});
+
+test('Job review requires completed work and rejects stale decisions and changed labels', async () => {
+  const { projectId, imageId, owner } = await fixture();
+  const reviewer = await actor('reviewer', projectId);
+  const job = await api(admin, 'POST', '/jobs', {
+    title: 'Test assignment', mode: 'classification', projectId,
+    assigneeId: owner.id, reviewerId: reviewer.id, imageIds: [imageId]
+  });
+  async function step(person, action, version, expected, note = '') {
+    const result = await api(person, 'PATCH', '/jobs/' + job._id, { action, version, note },
+      typeof expected === 'number' ? expected : 200);
+    if (typeof expected === 'string') assert.deepEqual(result, { status: expected, version: version + 1 });
+  }
+  await step(owner, 'submit', 0, 409);
+  await vote(owner, projectId, imageId, 'A');
+  await step(owner, 'submit', 0, 'submitted');
+  await step(owner, 'approve', 1, 403);
+  await step(reviewer, 'return', 1, 400);
+  await step(reviewer, 'return', 1, 'changes_requested', 'Check label');
+  await step(owner, 'submit', 1, 409);
+  await vote(owner, projectId, imageId, 'B');
+  await step(owner, 'submit', 2, 'submitted');
+  await vote(owner, projectId, imageId, 'A');
+  await step(reviewer, 'approve', 3, 409);
+  await step(owner, 'submit', 3, 'submitted');
+  await step(reviewer, 'approve', 4, 'approved');
+});
+
+test('A stale editor cannot overwrite a saved mask, and another user has an independent revision', async () => {
+  const { projectId, imageId, owner } = await fixture();
+  const other = await actor('user', projectId);
+  const path = '/segmentation/images/' + imageId;
+  await api(owner, 'PUT', path, annotation(0));
+  await api(other, 'PUT', path, annotation(0, 2));
+  await api(owner, 'PUT', path, annotation(0, 2), 409);
+  const saved = await api(owner, 'GET', path);
+  assert.equal(saved.revision, 1);
+  assert.equal(saved.regions[0].classId, 1);
+  const second = await api(other, 'GET', path);
+  assert.equal(second.revision, 1);
+  assert.equal(second.regions[0].classId, 2);
+  assert.equal(await Segmentation.countDocuments({ imageId }), 2);
+});
+
+async function approve(reviewer, imageId, raterIds) {
+  const path = '/segmentation/review/images/' + imageId;
+  const { review } = await api(reviewer, 'GET', path);
+  const result = await api(reviewer, 'PUT', path, {
+    status: 'approved', snapshot: review.snapshot, version: review.version, raterIds
+  });
+  return result.finalMask.version;
+}
+
+test('Approved PNG and JSON match MinIO, class IDs and SHA-256; edits invalidate the old export', async () => {
+  const { decodeMaskPng16 } = require('../../utils/maskRaster');
+  const { projectId, imageId, owner } = await fixture();
+  const reviewer = await actor('reviewer', projectId);
+  const path = '/segmentation/images/' + imageId;
+  const review = '/segmentation/review/images/' + imageId;
+  const download = review + '/final-mask/export/';
+  await api(owner, 'PUT', path, annotation(0));
+  await api(owner, 'GET', review, undefined, 403);
+  const version = await approve(reviewer, imageId, [owner.id]);
+  const mask = await api(reviewer, 'GET', download + 'png?version=' + version);
+  const metadata = await api(reviewer, 'GET', download + 'json?version=' + version);
+  const { width, height, bitDepth, pixels } = decodeMaskPng16(mask);
+  assert.deepEqual([width, height, bitDepth], [6, 4, 16]);
+  assert.deepEqual([...pixels.slice(6, 12)], [0, 1, 1, 1, 0, 0]);
+  assert.equal(metadata.finalMask.version, version);
+  assert.equal(metadata.finalMask.maskFile.sha256, createHash('sha256').update(mask).digest('hex'));
+  const record = await FinalMask.findOne({ imageId, version, status: 'approved' }).lean();
+  assert.equal(record.maskBucket, storage.FINAL_MASK_BUCKET);
+  const object = await storage.minioClient.getObject(record.maskBucket, record.maskStorageKey);
+  assert.deepEqual(Buffer.concat(await object.toArray()), mask);
+
+  await api(owner, 'PUT', path, annotation(1, 2));
+  const stale = await api(reviewer, 'GET', download + 'png?version=' + version, undefined, 409);
+  assert.equal(stale.code, 'NOT_CURRENTLY_APPROVED');
+  const next = await approve(reviewer, imageId, [owner.id]);
+  assert.ok(next > version);
+  for (const ext of ['png', 'json']) {
+    const old = await api(reviewer, 'GET', download + ext + '?version=' + version, undefined, 409);
+    assert.equal(old.code, 'VERSION_SUPERSEDED');
+  }
+  const updated = await api(reviewer, 'GET', download + 'png?version=' + next);
+  assert.equal(decodeMaskPng16(updated).pixels[7], 2);
+});
+
+test('A failed second approval cleans up the new object and keeps the previous approved PNG', async t => {
+  const { imageId, owner } = await fixture();
+  const path = '/segmentation/review/images/' + imageId;
+  await api(owner, 'PUT', '/segmentation/images/' + imageId, annotation(0));
+  const version = await approve(admin, imageId, [owner.id]);
+  const download = path + '/final-mask/export/png?version=' + version;
+  const before = await api(admin, 'GET', download);
+  const keys = await objectKeys(storage.FINAL_MASK_BUCKET);
+  const { review } = await api(admin, 'GET', path);
+  let stagedKey;
+  const create = t.mock.method(FinalMask, 'create', async doc => {
+    await storage.minioClient.statObject(doc.maskBucket, doc.maskStorageKey);
+    stagedKey = doc.maskStorageKey;
+    throw new Error('Injected MongoDB failure after mask upload');
+  });
+  await api(admin, 'PUT', path, {
+    status: 'approved', snapshot: review.snapshot, version: review.version, raterIds: [owner.id]
+  }, 500);
+  create.mock.restore();
+  assert.ok(stagedKey && !keys.includes(stagedKey));
+  assert.deepEqual(await objectKeys(storage.FINAL_MASK_BUCKET), keys);
+  assert.deepEqual(await api(admin, 'GET', download), before);
+  assert.equal(await FinalMask.countDocuments({ imageId }), 1);
+});
+
+test('A tied vote with an explicit negative exports background, not the positive mask', async () => {
+  const { decodeMaskPng16 } = require('../../utils/maskRaster');
+  const { projectId, imageId, owner } = await fixture();
+  const other = await actor('user', projectId);
+  const path = '/segmentation/images/' + imageId;
+  await api(owner, 'PUT', path, annotation(0));
+  await api(other, 'PUT', path, { ...annotation(0), regions: [], annotationState: 'negative' });
+  const version = await approve(admin, imageId, [owner.id, other.id]);
+  const mask = await api(admin, 'GET',
+    '/segmentation/review/images/' + imageId + '/final-mask/export/png?version=' + version);
+  assert.deepEqual([...decodeMaskPng16(mask).pixels], Array(24).fill(0));
+});
