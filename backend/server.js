@@ -1,7 +1,8 @@
 const express = require('express');
-const cors = require('cors'); 
-const connectDB = require('./config/db'); 
-const path = require('path');
+const cors = require('cors');
+const mongoose = require('mongoose');
+const connectDB = require('./config/db');
+const { reconcileInterruptedApprovals, recoverPendingImages } = require('./utils/finalMaskRecovery');
 const app = express();
 const authRoutes = require('./controllers/auth');
 const projectRoutes = require('./controllers/project');
@@ -14,8 +15,6 @@ const statisticsRoutes = require('./controllers/statistics');
 const userRoutes = require('./controllers/user');
 const exportRoutes = require('./controllers/export');
 const { verifyToken } = require('./middleware/authmiddleware');
-
-connectDB();
 
 const configuredOrigins = String(process.env.CORS_ORIGINS || '')
   .split(',')
@@ -63,6 +62,9 @@ app.use(cors({
 
 app.use('/api', authRoutes);
 app.use('/api', verifyToken);
+app.use('/api', require('./utils/activity').trackActivity);
+app.use('/api', require('./controllers/activity'));
+app.use('/api', require('./controllers/jobs'));
 app.use('/api', imageRoutes);
 app.use('/api', projectRoutes);
 app.use('/api', uploadRoutes);
@@ -72,9 +74,29 @@ app.use('/api', segmentationRoutes);
 app.use('/api', statisticsRoutes);
 app.use('/api', userRoutes);
 app.use('/api', exportRoutes);
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 const PORT = Number(process.env.PORT) || 5000;
-app.listen(PORT, () => {
-  console.log(`Server backend đang chạy ở http://localhost:${PORT}`);
+mongoose.connection.on('reconnected', async () => {
+  try {
+    await recoverPendingImages();
+  } catch (err) {
+    console.error('Lỗi đối soát Final Mask sau khi kết nối lại MongoDB:', err.message);
+  }
+});
+
+connectDB().then(async () => {
+  try {
+    const recovered = await reconcileInterruptedApprovals({ minAgeMs: 0 });
+    if (recovered.length > 0) {
+      console.log(`Đã đối soát ${recovered.length} thao tác duyệt Final Mask bị gián đoạn khi khởi động.`);
+    }
+  } catch (recoveryErr) {
+    console.error('Lỗi đối soát Final Mask khi khởi động:', recoveryErr.message);
+  }
+  app.listen(PORT, () => {
+    console.log(`Server backend đang chạy ở http://localhost:${PORT}`);
+  });
+}).catch((error) => {
+  console.error(`Lỗi kết nối MongoDB: ${error.message}`);
+  process.exit(1);
 });

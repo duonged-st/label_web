@@ -1,14 +1,16 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { downloadCsv } from '../utils/api';
 import Navigation from '../components/Navigation';
 import { Download, Loader2 } from 'lucide-react';
+import { toast } from '../utils/toast';
 
 export default function Statistics() {
   const [mode, setMode] = useState('classification');
   return (
     <div className="flex min-h-screen bg-gray-50">
       <Navigation />
-      <main className="flex-1 min-w-0 p-6 overflow-y-auto">
+      <main className="flex-1 min-w-0 p-6 overflow-y-auto animate-fade-in">
         <h1 className="text-2xl font-bold mb-6 text-gray-800">Báo cáo Thống kê</h1>
         <div role="tablist" aria-label="Loại thống kê" className="mb-6 grid grid-cols-2 rounded border border-gray-200 bg-white">
           {['Classification', 'Segmentation'].map((label) => {
@@ -38,6 +40,7 @@ function ClassificationStatistics() {
     projectStatistics: []
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [exportingProjectId, setExportingProjectId] = useState(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -70,30 +73,16 @@ function ClassificationStatistics() {
   }, []);
 
   const handleExportCSV = async (projectId, projectName) => {
+    setExportingProjectId(projectId);
+    const toastId = toast.loading(`Đang xuất CSV dự án "${projectName}"...`);
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/export/${projectId}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        alert(errorData.message || 'Lỗi khi xuất file!');
-        return;
-      }
-
-      const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `DuAn_${projectName}_Export.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadCsv(projectId, `DuAn_${projectName}_Export.csv`);
+      toast.update(toastId, { type: 'success', message: `Đã tải xuống CSV của dự án "${projectName}".` });
     } catch (error) {
       console.error('Lỗi tải CSV:', error);
-      alert('Không thể tải file lúc này!');
+      toast.update(toastId, { type: 'error', message: error.message || 'Không thể tải file lúc này!' });
+    } finally {
+      setExportingProjectId(null);
     }
   };
 
@@ -203,12 +192,13 @@ function ClassificationStatistics() {
                     )}
                   </div>
                   <div className="pt-4 border-t border-gray-100 flex justify-end">
-                    <button 
+                    <button
                       onClick={() => handleExportCSV(project._id, project.name)}
-                      className="flex items-center gap-2 px-4 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded text-sm font-medium transition-colors"
+                      disabled={exportingProjectId === project._id}
+                      className="flex items-center gap-2 px-4 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded text-sm font-medium transition-colors disabled:opacity-60"
                     >
-                      <Download className="w-4 h-4" />
-                      Xuất dữ liệu CSV
+                      {exportingProjectId === project._id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                      {exportingProjectId === project._id ? 'Đang xuất CSV...' : 'Xuất dữ liệu CSV'}
                     </button>
                   </div>
                 </div>

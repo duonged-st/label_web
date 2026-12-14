@@ -3,13 +3,8 @@ const Evaluation = require('../models/Evaluation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const { getImageDisplayName } = require('../utils/imageFile');
-const { classificationCsv } = require('../utils/classificationCsv');
+const { classificationCsv, serializeCsv } = require('../utils/classificationCsv');
 const router = express.Router();
-
-const toCsvField = (value) => {
-  const normalized = value === null || value === undefined ? '' : String(value);
-  return `"${normalized.replace(/"/g, '""')}"`;
-};
 
 router.get('/export/:projectId', verifyAdmin, async (req, res) => {
   try {
@@ -104,15 +99,10 @@ router.get('/export/user/:userId', verifyAdmin, async (req, res) => {
       ...annotators.map((annotator) => row.byAnnotator[annotator] || '')
     ]);
 
-    const csvContent = [
-      header.map(toCsvField).join(','),
-      ...rows.map((row) => row.map(toCsvField).join(','))
-    ].join('\n');
-
     const safeUsername = String(user.username || 'user').replace(/[^a-zA-Z0-9_-]/g, '_');
     res.setHeader('Content-disposition', `attachment; filename=user_${safeUsername}_labels.csv`);
     res.setHeader('Content-type', 'text/csv; charset=utf-8');
-    res.status(200).send(csvContent);
+    res.status(200).send(serializeCsv(header, rows));
   } catch (error) {
     console.error('Lỗi khi xuất CSV theo user:', error);
     res.status(500).json({ message: 'Lỗi server khi xuất file CSV theo người dùng' });

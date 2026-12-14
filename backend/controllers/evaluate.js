@@ -35,17 +35,21 @@ router.post('/evaluate', async (req, res) => {
         return { status: 403, message: 'Bạn không có quyền gán nhãn cho phần này của dự án!' };
       }
 
+      req.activityImage = { projectId: image.projectId, imageId: image._id };
       const allowedLabels = new Set(project.labels || []);
       if (finalLabels.some((label) => typeof label !== 'string' || !allowedLabels.has(label)) ||
           new Set(finalLabels).size !== finalLabels.length) {
         return { status: 400, message: 'Nhãn không hợp lệ hoặc trùng lặp trong dự án này!' };
       }
 
-      await Evaluation.findOneAndUpdate(
+      const previous = await Evaluation.findOneAndUpdate(
         { imageId, userId },
         { projectId, finalLabels, evaluatedAt: new Date() },
-        { upsert: true, new: true, setDefaultsOnInsert: true }
+        { upsert: true, returnDocument: 'before', setDefaultsOnInsert: true }
       );
+      req.audit?.(previous ? 'reclassify' : 'classify', {
+        imageId: image._id, projectId: image.projectId, before: previous?.finalLabels || [], after: finalLabels
+      });
       return { status: 200, message: 'Lưu các nhãn thành công!' };
     });
 
@@ -79,8 +83,10 @@ router.delete('/evaluate/:imageId', async (req, res) => {
         }
       }
 
+      req.activityImage = { projectId: image.projectId, imageId: image._id };
       const deletedEvaluation = await Evaluation.findOneAndDelete({ imageId, userId: req.user.userId });
       if (!deletedEvaluation) return { status: 404, message: 'Ảnh này chưa được gán nhãn!' };
+      req.audit?.('clear_labels', { imageId, projectId: image.projectId, before: deletedEvaluation.finalLabels, after: [] });
       return { status: 200, message: 'Reset thành công' };
     });
     res.status(result.status).json({ message: result.message });

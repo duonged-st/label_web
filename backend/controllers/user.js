@@ -8,7 +8,7 @@ const Image = require('../models/Image');
 const { getProjectPartIds } = require('../utils/projectAccess');
 const { ensureProjectImageParts } = require('../utils/imageParts');
 const { validateAccountCredentials, normalizeManagedRole } = require('../utils/accountSecurity');
-const { verifyAdmin, verifyToken } = require('../middleware/authmiddleware');
+const { verifyAdmin } = require('../middleware/authmiddleware');
 const router = express.Router();
 
 const normalizeProjectIdList = (projectIds) => Array.from(new Set(
@@ -29,11 +29,14 @@ const validateAllowedProjects = async (projectIds) => {
     return { projectIds: [], error: null };
   }
 
-  const existingProjectIds = await Project.find({ _id: { $in: normalizedProjectIds } })
-    .distinct('_id');
+  const projects = await Project.find({ _id: { $in: normalizedProjectIds } })
+    .select('_id splitPending').lean();
 
-  if (existingProjectIds.length !== normalizedProjectIds.length) {
+  if (projects.length !== normalizedProjectIds.length) {
     return { error: 'Một hoặc nhiều dự án được cấp quyền không tồn tại.' };
+  }
+  if (projects.some(project => project.splitPending)) {
+    return { error: 'Cần lưu lại cấu hình chia phần trước khi cấp quyền.' };
   }
 
   return { projectIds: normalizedProjectIds, error: null };
@@ -96,7 +99,7 @@ router.post('/users', verifyAdmin, async (req, res) => {
 
   const normalizedRole = normalizeManagedRole(req.body?.role);
   if (!normalizedRole) {
-    return res.status(400).json({ message: 'Vai trò chỉ có thể là user hoặc admin.' });
+    return res.status(400).json({ message: 'Vai trò phải là user, reviewer hoặc admin.' });
   }
 
   try {
@@ -127,6 +130,7 @@ router.post('/users', verifyAdmin, async (req, res) => {
       .populate('allowedProjects', 'name')
       .populate('projectPermissions.projectId', 'name splitPercent splitRatios');
 
+    req.audit?.('user_create', { targetUserId: user._id, after: [user.role] });
     return res.status(201).json({ message: 'Tạo tài khoản thành công!', user });
   } catch (createError) {
     if (createError?.code === 11000) {
@@ -137,8 +141,7 @@ router.post('/users', verifyAdmin, async (req, res) => {
   }
 });
 
-// FIX #5: Thêm verifyToken middleware guard tường minh cho route này
-router.get('/users/me/shuffle-seed', verifyToken, async (req, res) => {
+router.get('/users/me/shuffle-seed', async (req, res) => {
   try {
     const user = await User.findById(req.user.userId).select('labelingShuffleSeed');
 
@@ -164,7 +167,7 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
   try {
     const normalizedRole = normalizeManagedRole(role);
     if (!normalizedRole) {
-      return res.status(400).json({ message: 'Vai trò chỉ có thể là user hoặc admin.' });
+      return res.status(400).json({ message: 'Vai trò phải là user, reviewer hoặc admin.' });
     }
 
     const projectValidation = await validateAllowedProjects(allowedProjects);
@@ -172,7 +175,7 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: projectValidation.error });
     }
 
-    const existingUser = await User.findById(userId).select('projectPermissions');
+    const existingUser = await User.findById(userId).select('projectPermissions role allowedProjects');
     if (!existingUser) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
     }
@@ -198,6 +201,11 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
     if (!updatedUser) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
     }
+    req.audit?.('user_edit', {
+      targetUserId: updatedUser._id,
+      before: [existingUser.role, ...existingUser.allowedProjects.map(String)],
+      after: [updatedUser.role, ...projectValidation.projectIds.map(String)]
+    });
     res.status(200).json({ 
       message: 'Cập nhật phân quyền thành công!', 
       user: updatedUser 
@@ -221,6 +229,7 @@ router.delete('/users/:id', verifyAdmin, async (req, res) => {
       return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
     }
 
+    req.audit?.('user_delete', { targetUserId: deletedUser._id });
     return res.status(200).json({ message: 'Đã xóa người dùng thành công!' });
   } catch (error) {
     console.error('Lỗi xóa user:', error);

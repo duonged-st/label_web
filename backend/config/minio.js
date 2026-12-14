@@ -1,34 +1,15 @@
 const minio = require('minio');
+const { resolveMinioConfig } = require('../utils/securityConfig');
 
-const normalizeMinioEndpoint = (value) => {
-  const raw = String(value || 'minio').trim();
-  try {
-    const parsedUrl = new URL(raw.startsWith('http://') || raw.startsWith('https://') ? raw : `http://${raw}`);
-    const hostname = parsedUrl.hostname || 'minio';
-    const port = parsedUrl.port || '';
-    return {
-      endPoint: hostname,
-      port: port ? Number(port) : undefined,
-      useSSL: parsedUrl.protocol === 'https:'
-    };
-  } catch (error) {
-    const hostOnly = raw.split('/')[0].split(':')[0] || 'minio';
-    return {
-      endPoint: hostOnly,
-      port: undefined,
-      useSSL: false
-    };
-  }
-};
-
-const endpointConfig = normalizeMinioEndpoint(process.env.MINIO_ENDPOINT || 'minio');
-
-const MINIO_ENDPOINT = endpointConfig.endPoint;
-const MINIO_PORT = Number(process.env.MINIO_PORT || endpointConfig.port || 9000);
-const MINIO_ACCESS_KEY = String(process.env.MINIO_ACCESS_KEY || 'admin').trim();
-const MINIO_SECRET_KEY = String(process.env.MINIO_SECRET_KEY || 'admin123').trim();
-const MINIO_USE_SSL = String(process.env.MINIO_USE_SSL || process.env.MINIO_SECURE || endpointConfig.useSSL || false).toLowerCase() === 'true' || Boolean(endpointConfig.useSSL);
-const BUCKET_NAME = String(process.env.MINIO_BUCKET_NAME || 'originals').trim();
+const {
+  MINIO_ENDPOINT,
+  MINIO_PORT,
+  MINIO_ACCESS_KEY,
+  MINIO_SECRET_KEY,
+  MINIO_USE_SSL,
+  BUCKET_NAME,
+  FINAL_MASK_BUCKET
+} = resolveMinioConfig(process.env);
 
 const minioClient = new minio.Client({
   endPoint: MINIO_ENDPOINT,
@@ -38,12 +19,30 @@ const minioClient = new minio.Client({
   secretKey: MINIO_SECRET_KEY
 });
 
-module.exports = {
-  minioClient,
-  BUCKET_NAME,
-  MINIO_ENDPOINT,
-  MINIO_PORT,
-  MINIO_ACCESS_KEY,
-  MINIO_SECRET_KEY,
-  MINIO_USE_SSL
-};
+let finalMaskBucketPromise = null;
+
+async function ensureFinalMaskBucket() {
+  if (!finalMaskBucketPromise) {
+    finalMaskBucketPromise = (async () => {
+      const exists = await minioClient.bucketExists(FINAL_MASK_BUCKET);
+      if (!exists) {
+        await minioClient.makeBucket(FINAL_MASK_BUCKET);
+      }
+      try {
+        await minioClient.setBucketPolicy(FINAL_MASK_BUCKET, '');
+      } catch (policyErr) {
+        const code = policyErr?.code || '';
+        if (code !== 'NoSuchBucketPolicy' && policyErr?.statusCode !== 404) {
+          console.warn('Không thể đặt bucket policy private cho final-masks:', policyErr.message);
+        }
+      }
+      return FINAL_MASK_BUCKET;
+    })().catch((err) => {
+      finalMaskBucketPromise = null;
+      throw err;
+    });
+  }
+  return finalMaskBucketPromise;
+}
+
+module.exports = { minioClient, BUCKET_NAME, FINAL_MASK_BUCKET, ensureFinalMaskBucket };

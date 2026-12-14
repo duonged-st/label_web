@@ -1,0 +1,183 @@
+const mongoose = require('mongoose');
+const { ANNOTATION_STATES } = require('../../utils/segmentationState');
+
+const toObjectId = (value) => (
+  value instanceof mongoose.Types.ObjectId ? value : new mongoose.Types.ObjectId(String(value))
+);
+
+const buildUserImageAccessClauses = (user, requestedProjectId = null) => {
+  const projectPermissions = Array.isArray(user?.projectPermissions) ? user.projectPermissions : [];
+  const clauses = [];
+
+  for (const entry of projectPermissions) {
+    if (!entry?.projectId) continue;
+    const pid = String(entry.projectId);
+    if (requestedProjectId && pid !== String(requestedProjectId)) continue;
+    if (!Array.isArray(entry.partIds) || entry.partIds.length === 0) continue;
+    const normalizedPartIds = Array.from(new Set(entry.partIds.map((partId) => String(partId)).filter(Boolean)));
+    if (normalizedPartIds.length === 0) continue;
+    clauses.push({
+      projectId: toObjectId(pid),
+      partId: { $in: normalizedPartIds }
+    });
+  }
+
+  return clauses;
+};
+
+const matchesStatusFilter = (image, annotationType, status, isPersonalView, isAdmin = false) => {
+  if (!status || status === 'all') return true;
+  if (status === 'Chờ xóa') return isAdmin && Boolean(image.deletionPending);
+  if (image.deletionPending) return false;
+
+  const hasClassification = image.classification.status === 'labeled';
+  const hasSegmentation = (!isAdmin || isPersonalView)
+    ? image.segmentation.hasPersonalAnnotation
+    : image.segmentation.hasValidAnnotation;
+
+  if (annotationType === 'classification') {
+    if (status === 'Đã gán' || status === 'labeled') return hasClassification;
+    if (status === 'Chưa gán' || status === 'unlabeled') return !hasClassification;
+    return true;
+  }
+
+  if (annotationType === 'segmentation') {
+    switch (status) {
+      case 'seg_unannotated':
+        return image.segmentation.personalStatus === ANNOTATION_STATES.UNANNOTATED;
+      case 'seg_annotated':
+        return image.segmentation.personalStatus === ANNOTATION_STATES.ANNOTATED;
+      case 'seg_negative':
+        return image.segmentation.personalStatus === ANNOTATION_STATES.NEGATIVE;
+      case 'seg_any_negative':
+        return isAdmin
+          ? (image.segmentation.negativeCount || 0) > 0
+          : image.segmentation.personalStatus === ANNOTATION_STATES.NEGATIVE;
+      case 'seg_review_unlabeled':
+        return image.segmentation.reviewStatus === 'unlabeled';
+      case 'seg_review_pending':
+        return image.segmentation.reviewStatus === 'pending';
+      case 'seg_review_changes_requested':
+        return image.segmentation.reviewStatus === 'changes_requested';
+      case 'seg_review_approved':
+        return image.segmentation.reviewStatus === 'approved';
+      case 'Đã gán':
+      case 'labeled':
+        return hasSegmentation;
+      case 'Chưa gán':
+      case 'unlabeled':
+        return !hasSegmentation;
+      default:
+        return true;
+    }
+  }
+
+  switch (status) {
+    case 'Đã gán':
+    case 'labeled':
+      return hasClassification || hasSegmentation;
+    case 'Chưa gán':
+    case 'unlabeled':
+      return !hasClassification && !hasSegmentation;
+    case 'both_labeled':
+      return hasClassification && hasSegmentation;
+    case 'classification_only':
+      return hasClassification && !hasSegmentation;
+    case 'segmentation_only':
+      return !hasClassification && hasSegmentation;
+    case 'seg_review_unlabeled':
+      return image.segmentation.reviewStatus === 'unlabeled';
+    case 'seg_review_pending':
+      return image.segmentation.reviewStatus === 'pending';
+    case 'seg_review_changes_requested':
+      return image.segmentation.reviewStatus === 'changes_requested';
+    case 'seg_review_approved':
+      return image.segmentation.reviewStatus === 'approved';
+    default:
+      return true;
+  }
+};
+
+const getActiveModeLabels = (image, annotationType) => {
+  if (annotationType === 'classification') return image.classification.labels;
+  if (annotationType === 'segmentation') return image.segmentation.labels;
+  return Array.from(new Set([...(image.classification.labels || []), ...(image.segmentation.labels || [])]));
+};
+
+const parseImageListQuery = (queryParams = {}, isAdmin = false) => {
+  const {
+    projectId,
+    status,
+    label,
+    search = '',
+    annotationType = 'all',
+    page = 1,
+    limit = 20,
+    personal = 'false',
+    includePending = 'false'
+  } = queryParams;
+
+  const isAllLimit = String(limit).toLowerCase() === 'all';
+  // Non-admin scope is always strictly personal regardless of any `personal` query parameter.
+  const isPersonalView = isAdmin ? String(personal).toLowerCase() === 'true' : true;
+  const parsedPage = Number(page) > 0 ? Math.floor(Number(page)) : 1;
+  const parsedLimit = Number(limit) > 0 ? Math.floor(Number(limit)) : 20;
+  const normalizedAnnotationType = ['all', 'classification', 'segmentation'].includes(String(annotationType))
+    ? String(annotationType)
+    : 'all';
+  const normalizedSearch = String(search || '').trim().slice(0, 200).toLowerCase();
+  const normalizedLabelFilter = String(label || '').trim().toLowerCase();
+  const isPendingFilter = isAdmin && status === 'Chờ xóa';
+  const shouldIncludePending = isAdmin && String(includePending).toLowerCase() === 'true';
+  const skipCount = (parsedPage - 1) * parsedLimit;
+  const hasPostFilters = Boolean(
+    normalizedSearch ||
+    (status && status !== 'all' && !isPendingFilter) ||
+    (normalizedLabelFilter && normalizedLabelFilter !== 'all') ||
+    isAllLimit
+  );
+
+  return {
+    projectId,
+    status,
+    isAllLimit,
+    isPersonalView,
+    parsedPage,
+    parsedLimit,
+    normalizedAnnotationType,
+    normalizedSearch,
+    normalizedLabelFilter,
+    isPendingFilter,
+    shouldIncludePending,
+    skipCount,
+    hasPostFilters
+  };
+};
+
+const matchesSearchAndLabel = (image, { normalizedAnnotationType, normalizedLabelFilter, normalizedSearch }) => {
+  if (normalizedLabelFilter && normalizedLabelFilter !== 'all') {
+    const labels = getActiveModeLabels(image, normalizedAnnotationType);
+    const labelMatch = labels.some((item) => String(item).trim().toLowerCase() === normalizedLabelFilter);
+    if (!labelMatch) return false;
+  }
+
+  if (normalizedSearch) {
+    const filenameMatch = String(image.filename || '').toLowerCase().includes(normalizedSearch);
+    if (!filenameMatch) {
+      const labels = getActiveModeLabels(image, normalizedAnnotationType);
+      const labelSearchMatch = labels.some((item) => String(item).toLowerCase().includes(normalizedSearch));
+      if (!labelSearchMatch) return false;
+    }
+  }
+
+  return true;
+};
+
+module.exports = {
+  toObjectId,
+  buildUserImageAccessClauses,
+  matchesStatusFilter,
+  getActiveModeLabels,
+  parseImageListQuery,
+  matchesSearchAndLabel
+};

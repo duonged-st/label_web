@@ -4,6 +4,35 @@ A full-stack, multi-user image annotation platform for building computer vision 
 
 Developed as part of AI and Computer Vision engineering work at SigM Lab.
 
+## Tests and CI
+
+The [CI workflow](.github/workflows/ci.yml) runs on pushes and pull requests.
+It also supports manual runs from GitHub Actions. It only reads the repository
+and runs tests and a frontend build. It has no deployment step or lab credentials.
+
+Use Node.js 22 and run these commands from the repository root.
+
+```sh
+npm --prefix backend ci
+npm --prefix backend test
+npm --prefix frontend ci
+npm --prefix frontend run lint
+npm --prefix frontend test
+npm --prefix frontend run build
+cd frontend
+npx playwright install chromium
+npm run test:e2e
+```
+
+Playwright starts a local preview on port 4178 using the last frontend build.
+Rebuild after changing the UI. On Windows with Edge installed, you can skip
+the Chromium download and set `$env:PW_CHANNEL = 'msedge'` in PowerShell
+before running `npm run test:e2e`.
+
+Backend tests exercise Express routes with simulated database and storage
+operations. Browser tests intercept API requests and use synthetic images.
+The suite runs without Docker, MongoDB, MinIO, MedSAM or a GPU.
+
 ## Features
 
 * Create annotation projects with custom label sets.
@@ -31,7 +60,7 @@ flowchart TD
 
 | Layer      | Technologies                                                     |
 | ---------- | ---------------------------------------------------------------- |
-| Frontend   | React 19, Vite, Material UI, Tailwind CSS, Lucide React          |
+| Frontend   | React 19, Vite, Tailwind CSS, Lucide React                       |
 | Backend    | Node.js 22, Express 5, Mongoose, JWT, Multer                     |
 | AI service | Flask, TensorFlow/Keras, PyTorch, ONNX Runtime, Ultralytics YOLO |
 | Data       | MongoDB, MinIO                                                   |
@@ -52,40 +81,37 @@ git clone https://github.com/duonged-st/label_web.git
 cd label_web
 ```
 
-### 2. Configure the backend
+### 2. Configure Docker Compose and the application
 
-Create the local environment file:
+For a new installation, create both files from the repository root. If local files already exist, keep them and compare them with the examples before adding missing variables.
 
 ```bash
-cp backend/.env.example backend/.env
+test -f .env || cp .env.example .env
+test -f backend/.env || cp backend/.env.example backend/.env
 ```
 
-For the current `docker-compose.yml`, use the following development configuration. Generate a new JWT secret with `openssl rand -hex 32` and choose your own admin password.
+Replace the placeholders before starting the services.
 
-```dotenv
-MONGO_URI=mongodb://admin:admin@mongodb:27017/image_annotation?authSource=admin
-JWT_SECRET=replace-with-at-least-32-random-characters
+1. In `.env`, choose credentials for MongoDB and MinIO. For an existing installation, keep the credentials used by the running services.
+2. In `backend/.env`, put the MongoDB username and password in `MONGO_URI`. Percent-encode special characters in the URI. Set `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` to match `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` for the bundled MinIO service.
+3. Generate separate values for `JWT_SECRET` and `AI_SERVICE_TOKEN` by running `openssl rand -hex 32` twice. Choose an initial admin password of at least 12 characters.
 
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=replace-with-a-password-of-at-least-12-characters
-
-MINIO_ENDPOINT=minio
-MINIO_PORT=9000
-MINIO_ACCESS_KEY=admin
-MINIO_SECRET_KEY=admin123
-AI_MODEL_BUCKET=aimodels
-
-AI_SERVICE_URL=http://ai-service:5001
-CORS_ORIGINS=http://localhost
-```
-
-> The MongoDB and MinIO credentials above match the repository's current Docker Compose defaults and are intended for local development only.
+Docker Compose passes `backend/.env` to the backend and AI service. The frontend uses relative `/api` URLs through Nginx and needs no environment file. Keep both local files out of Git.
 
 ### 3. Start the application
 
 ```bash
 docker compose up --build
 ```
+
+CPU is the default. To request an NVIDIA GPU for the same AI service, set `LABELWEB_DEVICE=gpu` on a host configured for [GPU access in Docker](https://docs.docker.com/compose/how-tos/gpu-support/).
+
+```powershell
+$env:LABELWEB_DEVICE = "gpu"
+docker compose up --build
+```
+
+On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. The internal `/health` endpoint reports the selected devices in `gpu.torch_device` and `medsam.device`.
 
 After the containers start, open:
 
@@ -157,7 +183,7 @@ Notes:
 
 * A raw PyTorch `state_dict` cannot be loaded without its model architecture. Export to ONNX or TorchScript instead.
 * Generic ONNX and PyTorch inference assumes an image-classification input with ImageNet normalization.
-* Models with custom inputs or outputs may require an adapter in `ai-service/app.py`.
+* Models with custom inputs or outputs may require an adapter in `ai-service/service/inference.py` (or `ai-service/service/model_loaders.py`).
 * The service keeps at most three models loaded simultaneously.
 * Idle models are unloaded automatically after 30 minutes.
 * Only trusted administrators should be allowed to upload serialized model files.
@@ -180,23 +206,56 @@ Authorization: Bearer <token>
 | AI models             | `/api/ai-models/*`                                                 | User / Admin          |
 | Statistics and export | `/api/statistics/*`, `/api/export/*`                               | Admin                 |
 
+## Documentation
+
+Specialized technical and workflow guides live under `docs/`:
+
+* [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) — 2D segmentation tools, raster/16-bit PNG export, multi-rater consensus review, Final Mask approval, and MedSAM setup.
+* [Assignment & Review Workflow](docs/WORKFLOW.md) — roles, job assignment, review/revision cycle, overview metrics, and activity logging.
+* [Classification CSV Export Format](docs/CLASSIFICATION_EXPORT.md) — column schema and aggregation rules for Classification CSV exports.
+
 ## Project Structure
 
 ```text
 label_web/
+├── docs/                   # Specialized feature and workflow documentation
+│   ├── CLASSIFICATION_EXPORT.md
+│   ├── SEGMENTATION.md
+│   └── WORKFLOW.md
 ├── frontend/               # React UI, built and served by Nginx
 │   └── src/
-│       ├── components/
-│       ├── pages/
-│       └── utils/
+│       ├── components/     # Shared UI components (Navigation, AuthImage, Jobs)
+│       ├── features/       # Feature-based modules
+│       │   ├── images/
+│       │   ├── models/
+│       │   ├── projects/
+│       │   └── segmentation/
+│       │       ├── canvas/
+│       │       ├── components/
+│       │       ├── editor/
+│       │       ├── review/
+│       │       ├── utils/
+│       │       └── workers/
+│       ├── pages/          # Route-level composition pages
+│       └── utils/          # Shared API client, auth image, toast, helpers
 ├── backend/                # Express REST API
 │   ├── config/
-│   ├── controllers/
+│   ├── controllers/        # Thin HTTP route handlers
 │   ├── middleware/
 │   ├── models/
 │   ├── scripts/
-│   └── utils/
+│   ├── services/           # Business logic, storage, and repositories
+│   │   ├── aiModel/
+│   │   ├── image/
+│   │   ├── project/
+│   │   └── segmentation/
+│   ├── utils/              # Shared domain utilities
+│   └── workers/            # Piscina mask worker pool and worker script
 ├── ai-service/             # Flask model loading and inference service
+│   ├── app.py              # Flask entrypoint & daemon startup
+│   ├── medsam_model.py
+│   ├── medsam_vendor/
+│   └── service/            # Runtime, model loaders, inference, cache, API
 └── docker-compose.yml      # Local multi-service environment
 ```
 
@@ -231,7 +290,7 @@ docker compose ps
 ## Troubleshooting
 
 * **Backend exits at startup:** Ensure `backend/.env` exists and `JWT_SECRET` contains at least 32 characters.
-* **MongoDB authentication fails:** Ensure the credentials in `MONGO_URI` match the values in `docker-compose.yml`.
+* If MongoDB authentication fails, check that `MONGO_URI` uses the credentials configured when the database was initialized.
 * **Image or model storage fails:** Ensure the backend, AI service, and MinIO use matching access keys and bucket names.
 * **AI prediction is unavailable:** Load the model from Model Management and check http://localhost:5001/health.
 * **Frontend changes do not appear:** Rebuild it with `docker compose up -d --build frontend`.

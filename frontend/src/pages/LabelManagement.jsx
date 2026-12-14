@@ -1,101 +1,56 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
+import { requestJson, useSelectableList } from '../utils/api';
 import Navigation from '../components/Navigation';
-import { Plus, Trash2, Edit2, Check, X } from 'lucide-react';
+import { Plus, Trash2, Edit2, Check, X, Loader2 } from 'lucide-react';
+import { toast } from '../utils/toast';
 export default function LabelManagement() {
-  const [datasets, setDatasets] = useState([]);
-  const [selectedDatasetId, setSelectedDatasetId] = useState(null);
+  const [datasets, selectedDatasetId, setSelectedDatasetId, fetchProjects] = useSelectableList('/projects');
   const [newLabelName, setNewLabelName] = useState('');
   const [editingLabelIndex, setEditingLabelIndex] = useState(null);
   const [editingLabelName, setEditingLabelName] = useState('');
+  const [pendingAction, setPendingAction] = useState(null);
 
-  const fetchProjects = async () => {
+  const selectedDataset = datasets.find((dataset) => dataset._id === selectedDatasetId);
+
+  const saveLabels = async (action, labels, labelChange, loading, success) => {
+    if (pendingAction) return;
+    setPendingAction(action);
+    const toastId = toast.loading(loading);
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch('/api/projects', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await response.json();
-      
-      if (response.ok) {
-        setDatasets(data);
-        if (data.length > 0 && !selectedDatasetId) {
-          setSelectedDatasetId(data[0]._id);
-        }
-      }
-    } catch (error) {
-      console.error('Lỗi tải dữ liệu:', error);
-    }
-  };
-  useEffect(() => {
-    fetchProjects();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const selectedDataset = datasets.find(d => d._id === selectedDatasetId);
-
-  const handleAddLabel = async () => {
-    if (!newLabelName.trim()) {
-      alert('Vui lòng nhập tên nhãn');
-      return;
-    }
-    if (selectedDataset.labels.includes(newLabelName.trim())) {
-      alert('Nhãn này đã tồn tại trong dự án!');
-      return;
-    }
-
-    try {
-      const updatedLabels = [...selectedDataset.labels, newLabelName.trim()];
-
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/projects/${selectedDatasetId}`, {
+      await requestJson(`/projects/${selectedDatasetId}`, {
         method: 'PUT',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}` 
-        },
-        body: JSON.stringify({ labels: updatedLabels })
+        body: JSON.stringify({ labels, labelChange })
       });
-
-      if (response.ok) {
-        setNewLabelName('');
-        fetchProjects();
-      } else {
-        const data = await response.json();
-        alert(data.message || 'Lỗi khi thêm nhãn!');
-      }
+      if (action === 'add') setNewLabelName('');
+      if (action === 'edit') handleCancelEdit();
+      toast.update(toastId, { type: 'success', message: success });
+      await fetchProjects();
     } catch (error) {
-      console.error('Lỗi:', error);
+      toast.update(toastId, { type: 'error', message: error.status ? error.message : 'Không thể kết nối đến máy chủ!' });
+    } finally {
+      setPendingAction(null);
     }
   };
 
-  const handleDeleteLabel = async (indexToRemove) => {
+  const validName = (name) => {
+    if (!name) toast.warning('Vui lòng nhập tên nhãn');
+    else if (selectedDataset.labels.includes(name)) toast.warning('Nhãn này đã tồn tại trong dự án!');
+    else return true;
+    return false;
+  };
+
+  const handleAddLabel = () => {
+    const name = newLabelName.trim();
+    if (!validName(name)) return;
+    return saveLabels('add', [...selectedDataset.labels, name], undefined,
+      `Đang thêm nhãn "${name}"...`, `Đã thêm nhãn "${name}".`);
+  };
+
+  const handleDeleteLabel = (index) => {
     if (!window.confirm('Xóa nhãn này khỏi dự án và mọi kết quả gán nhãn trước đó?')) return;
-
-    try {
-      const updatedLabels = selectedDataset.labels.filter((_, index) => index !== indexToRemove);
-
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/projects/${selectedDatasetId}`, {
-        method: 'PUT',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}` 
-        },
-        body: JSON.stringify({
-          labels: updatedLabels,
-          labelChange: { type: 'delete', from: selectedDataset.labels[indexToRemove] }
-        })
-      });
-
-      if (response.ok) {
-        fetchProjects();
-      } else {
-        const data = await response.json();
-        alert(data.message || 'Lỗi khi xóa nhãn!');
-      }
-    } catch (error) {
-      console.error('Lỗi:', error);
-    }
+    const labels = selectedDataset.labels.filter((_, i) => i !== index);
+    return saveLabels('delete', labels, { type: 'delete', from: selectedDataset.labels[index] },
+      'Đang xóa nhãn và cập nhật dữ liệu...', 'Đã xóa nhãn thành công!');
   };
 
   const startEditing = (index, currentName) => {
@@ -103,52 +58,14 @@ export default function LabelManagement() {
     setEditingLabelName(currentName);
   };
 
-  const handleSaveLabel = async () => {
-    if (!editingLabelName.trim()) {
-      alert('Vui lòng nhập tên nhãn');
-      return;
-    }
-
-    const oldName = selectedDataset.labels[editingLabelIndex];
-    const newName = editingLabelName.trim();
-    if (newName === oldName) {
-      handleCancelEdit();
-      return;
-    }
-    if (selectedDataset.labels.includes(newName)) {
-      alert('Nhãn này đã tồn tại trong dự án!');
-      return;
-    }
-
-    try {
-      const updatedLabels = selectedDataset.labels.map((label, index) => 
-        index === editingLabelIndex ? newName : label
-      );
-
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/projects/${selectedDatasetId}`, {
-        method: 'PUT',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}` 
-        },
-        body: JSON.stringify({
-          labels: updatedLabels,
-          labelChange: { type: 'rename', from: oldName, to: newName }
-        })
-      });
-
-      if (response.ok) {
-        setEditingLabelIndex(null);
-        setEditingLabelName('');
-        fetchProjects();
-      } else {
-        const data = await response.json();
-        alert(data.message || 'Lỗi khi cập nhật nhãn!');
-      }
-    } catch (error) {
-      console.error('Lỗi:', error);
-    }
+  const handleSaveLabel = () => {
+    const from = selectedDataset.labels[editingLabelIndex];
+    const to = editingLabelName.trim();
+    if (to === from) return handleCancelEdit();
+    if (!validName(to)) return;
+    const labels = selectedDataset.labels.map((label, i) => i === editingLabelIndex ? to : label);
+    return saveLabels('edit', labels, { type: 'rename', from, to },
+      `Đang cập nhật nhãn "${to}"...`, `Đã đổi tên nhãn thành "${to}".`);
   };
 
   const handleCancelEdit = () => {
@@ -160,7 +77,7 @@ export default function LabelManagement() {
     <div className="flex min-h-screen bg-gray-50">
       <Navigation />
 
-      <main className="flex-1 p-6">
+      <main className="flex-1 p-6 animate-fade-in">
         <h1 className="text-2xl font-bold mb-6">Quản lý nhãn</h1>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -212,10 +129,11 @@ export default function LabelManagement() {
                   />
                   <button
                     onClick={handleAddLabel}
-                    className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 transition-colors"
+                    disabled={Boolean(pendingAction)}
+                    className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-60 transition-colors"
                   >
-                    <Plus className="w-4 h-4" />
-                    Thêm
+                    {pendingAction === 'add' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                    {pendingAction === 'add' ? 'Đang thêm...' : 'Thêm'}
                   </button>
                 </div>
 

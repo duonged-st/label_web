@@ -40,19 +40,6 @@ const hasProjectAccess = (user, projectId) => {
   return false;
 };
 
-const hasProjectPartAccess = (user, projectId, sectionId) => {
-  if (!user || !projectId || !sectionId) return false;
-  if (normalizeRole(user.role) === 'admin') return true;
-
-  const permissionEntry = getProjectPermissionEntry(user, projectId);
-  if (permissionEntry) {
-    return Array.isArray(permissionEntry.partIds) && permissionEntry.partIds.some((partId) => normalizeId(partId) === normalizeId(sectionId));
-  }
-
-  const allowedProjects = Array.isArray(user.allowedProjects) ? user.allowedProjects : [];
-  return allowedProjects.some((allowedProjectId) => normalizeId(allowedProjectId) === normalizeId(projectId));
-};
-
 const normalizeSplitRatios = (splitRatios, splitPercent = 100) => {
   const ratios = Array.isArray(splitRatios)
     ? splitRatios.map((ratio) => Number(ratio)).filter((ratio) => Number.isInteger(ratio) && ratio >= 10 && ratio <= 100 && ratio % 10 === 0)
@@ -212,7 +199,6 @@ const assignNewImagePartIds = (project, images, count) => {
 module.exports = {
   normalizeRole,
   hasProjectAccess,
-  hasProjectPartAccess,
   getProjectPermissionEntry,
   getAccessibleProjectIds,
   normalizeSplitRatios,

@@ -15,4 +15,6 @@ const withProjectWriteLock = async (projectId, operation) => {
   }
 };
 
-module.exports = { withProjectWriteLock };
+const isProjectWriteLocked = (projectId) => locks.has(String(projectId));
+
+module.exports = { withProjectWriteLock, isProjectWriteLocked };

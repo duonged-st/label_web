@@ -21,6 +21,7 @@ RUN python -c "from pathlib import Path; import site; print(*(path for directory
     && ldconfig
 
 COPY app.py medsam_model.py ./
+COPY service ./service
 COPY medsam_vendor ./medsam_vendor
 EXPOSE 5001
 CMD ["python", "app.py"]
