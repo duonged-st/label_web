@@ -1,0 +1,105 @@
+{
+  "id": null,
+  "uid": "labelweb-ops-overview",
+  "title": "LabelWeb Operations & Lab Health",
+  "tags": ["labelweb", "operations"],
+  "timezone": "Asia/Ho_Chi_Minh",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Core & AI Dependencies (1=Up)",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "labelweb_dependency_up", "legendFormat": "{{dependency}}", "refId": "A" },
+        { "expr": "probe_success{job=\"blackbox-http\",instance=\"http://frontend:80/nginx-health\"}", "legendFormat": "frontend", "refId": "B" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Backup Status (1=OK) & Age (Hours)",
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "labelweb_backup_last_status", "legendFormat": "last_status", "refId": "A" },
+        { "expr": "(time() - labelweb_backup_last_success_timestamp_seconds) / 3600", "legendFormat": "hours_since_success", "refId": "B" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "MedSAM Queue",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "labelweb_medsam_queue_running", "legendFormat": "running", "refId": "A" },
+        { "expr": "labelweb_medsam_queue_waiting", "legendFormat": "waiting", "refId": "B" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Host CPU & RAM Usage (%)",
+      "gridPos": { "x": 0, "y": 5, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "100 * (1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))", "legendFormat": "CPU %", "refId": "A" },
+        { "expr": "100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))", "legendFormat": "RAM %", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Host Disk Usage (%)",
+      "gridPos": { "x": 12, "y": 5, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "100 * (1 - (node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay|squashfs|nsfs|ramfs\"} / node_filesystem_size_bytes{fstype!~\"tmpfs|overlay|squashfs|nsfs|ramfs\"}))", "legendFormat": "{{mountpoint}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Backend API Latency p95 (s) & 5xx Error Rate (%)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum(rate(labelweb_http_request_duration_seconds_bucket{route!~\".*/sam$|.*/upload$\"}[5m])) by (le))", "legendFormat": "p95 latency (s)", "refId": "A" },
+        { "expr": "100 * (sum(rate(labelweb_http_requests_total{status_class=\"5xx\"}[5m])) / clamp_min(sum(rate(labelweb_http_requests_total[5m])), 0.001))", "legendFormat": "5xx rate (%)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "GPU Utilization (%) & VRAM Usage (%)",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "DCGM_FI_DEV_GPU_UTIL", "legendFormat": "GPU {{gpu}} util %", "refId": "A" },
+        { "expr": "100 * (DCGM_FI_DEV_FB_USED / clamp_min(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE, 1))", "legendFormat": "GPU {{gpu}} VRAM %", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Container Memory Usage (MiB)",
+      "gridPos": { "x": 0, "y": 19, "w": 24, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "labelweb-prometheus" },
+      "targets": [
+        { "expr": "container_memory_working_set_bytes{name!=\"\"} / 1024 / 1024", "legendFormat": "{{name}}", "refId": "A" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "decmbytes" } }
+    }
+  ]
+}

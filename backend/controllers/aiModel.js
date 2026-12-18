@@ -6,6 +6,8 @@ const os = require('os');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const aiModelService = require('../services/aiModel/aiModelService');
 const { unlinkSafe } = require('../services/aiModel/modelStorage');
+const { formatSafeError } = require('../utils/safeLog');
+const { createSafeTempStorage, handleMulterUpload } = require('../utils/uploadSecurity');
 
 const router = express.Router();
 
@@ -14,27 +16,22 @@ if (!fs.existsSync(tempDir)) {
   fs.mkdirSync(tempDir, { recursive: true });
 }
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, tempDir),
-  filename: (req, file, cb) => {
-    const uniquePrefix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `${uniquePrefix}-${file.originalname}`);
-  }
-});
+const maxModelUploadMb = Number(process.env.MAX_MODEL_UPLOAD_MB) || 4096;
+const storage = createSafeTempStorage(tempDir, 'model.bin');
 
 const upload = multer({
   storage,
   limits: {
-    fileSize: Infinity,
+    fileSize: maxModelUploadMb * 1024 * 1024,
     files: 2
   }
 });
 
 // Upload model file lên MinIO và lưu metadata vào MongoDB.
-router.post('/ai-models/upload', verifyAdmin, upload.fields([
+router.post('/ai-models/upload', verifyAdmin, handleMulterUpload(upload.fields([
   { name: 'modelFile', maxCount: 1 },
   { name: 'labelFile', maxCount: 1 }
-]), async (req, res) => {
+])), async (req, res) => {
   const file = req.files?.modelFile?.[0];
   const labelFile = req.files?.labelFile?.[0];
   try {
@@ -50,8 +47,8 @@ router.post('/ai-models/upload', verifyAdmin, upload.fields([
     if (error.status) {
       return res.status(error.status).json({ message: error.message });
     }
-    console.error('Lỗi upload ai model:', error);
-    return res.status(500).json({ message: 'Lỗi server khi upload ai model', error: error.message });
+    console.error('Lỗi upload ai model:', formatSafeError(error));
+    return res.status(500).json({ message: 'Lỗi server khi upload ai model', error: formatSafeError(error) });
   } finally {
     await unlinkSafe(file?.path);
     await unlinkSafe(labelFile?.path);

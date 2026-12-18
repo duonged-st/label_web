@@ -1,14 +1,19 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const Evaluation = require('../models/Evaluation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const { getImageDisplayName } = require('../utils/imageFile');
 const { classificationCsv, serializeCsv } = require('../utils/classificationCsv');
+const { formatSafeError } = require('../utils/safeLog');
 const router = express.Router();
 
 router.get('/export/:projectId', verifyAdmin, async (req, res) => {
   try {
     const { projectId } = req.params;
+    if (!mongoose.isValidObjectId(projectId)) {
+      return res.status(400).json({ message: 'Mã dự án không hợp lệ!' });
+    }
     const data = await Evaluation.find({ projectId })
       .populate({ path: 'imageId', select: 'filename storageKey path deletionPending', match: { projectId, deletionPending: { $ne: true } } })
       .select('imageId userId finalLabels evaluatedAt').lean();
@@ -25,11 +30,12 @@ router.get('/export/:projectId', verifyAdmin, async (req, res) => {
       return res.status(404).json({ message: 'Không có dữ liệu ảnh hợp lệ để xuất file!' });
     }
 
-    res.setHeader('Content-disposition', `attachment; filename=dataset_${projectId}.csv`);
+    const safeProjectId = String(projectId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.setHeader('Content-disposition', `attachment; filename=dataset_${safeProjectId}.csv`);
     res.setHeader('Content-type', 'text/csv; charset=utf-8');
     res.status(200).send(csv);
   } catch (error) {
-    console.error("Lỗi khi xuất dữ liệu:", error);
+    console.error('Lỗi khi xuất dữ liệu:', formatSafeError(error));
     res.status(500).json({ message: 'Lỗi server khi xuất file' });
   }
 });
@@ -37,6 +43,9 @@ router.get('/export/:projectId', verifyAdmin, async (req, res) => {
 router.get('/export/user/:userId', verifyAdmin, async (req, res) => {
   try {
     const { userId } = req.params;
+    if (!mongoose.isValidObjectId(userId)) {
+      return res.status(400).json({ message: 'Mã người dùng không hợp lệ!' });
+    }
     const user = await User.findById(userId).select('username');
 
     if (!user) {
@@ -104,8 +113,9 @@ router.get('/export/user/:userId', verifyAdmin, async (req, res) => {
     res.setHeader('Content-type', 'text/csv; charset=utf-8');
     res.status(200).send(serializeCsv(header, rows));
   } catch (error) {
-    console.error('Lỗi khi xuất CSV theo user:', error);
+    console.error('Lỗi khi xuất CSV theo user:', formatSafeError(error));
     res.status(500).json({ message: 'Lỗi server khi xuất file CSV theo người dùng' });
   }
 });
+
 module.exports = router;

@@ -1,0 +1,141 @@
+groups:
+  - name: labelweb-availability
+    rules:
+      - alert: LabelWebFrontendDown
+        expr: probe_success{job="blackbox-http",instance="http://frontend:80/nginx-health"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LabelWeb Frontend Nginx is down"
+          description: "Blackbox HTTP probe to frontend /nginx-health failed for more than 1 minute."
+
+      - alert: LabelWebBackendDown
+        expr: up{job="labelweb-backend"} == 0 or probe_success{job="blackbox-http",instance="http://backend:5000/api/health"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LabelWeb Backend API is down or unhealthy"
+          description: "Backend Prometheus scrape or /api/health probe failed for more than 1 minute."
+
+      - alert: LabelWebMongoDbDown
+        expr: labelweb_dependency_up{dependency="mongodb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LabelWeb MongoDB dependency is down"
+          description: "Backend health check reports MongoDB disconnected for more than 1 minute."
+
+      - alert: LabelWebMinioDown
+        expr: labelweb_dependency_up{dependency="minio"} == 0 or probe_success{job="blackbox-http",instance="http://minio:9000/minio/health/live"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LabelWeb MinIO object storage is down"
+          description: "MinIO liveness probe or backend MinIO check failed for more than 1 minute."
+
+      - alert: LabelWebAiServiceDown
+        expr: labelweb_dependency_up{dependency="ai_service"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LabelWeb AI Service is unavailable"
+          description: "AI Service health probe failed for 2 minutes. Manual Classification and Segmentation remain available."
+
+  - name: labelweb-resources
+    rules:
+      - alert: LabelWebDiskSpaceLow
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"}) < 0.20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host disk free space below 20%"
+          description: "Filesystem {{ $labels.mountpoint }} has less than 20% free space."
+
+      - alert: LabelWebDiskSpaceCritical
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"}) < 0.10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host disk free space critically low (<10%)"
+          description: "Filesystem {{ $labels.mountpoint }} has less than 10% free space. Immediate cleanup or expansion required."
+
+      - alert: LabelWebMemoryHigh
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host RAM usage above 90%"
+          description: "Available memory on the lab host has stayed below 10% for 5 minutes."
+
+      - alert: LabelWebGpuMemoryHigh
+        expr: (DCGM_FI_DEV_FB_USED / clamp_min(DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE, 1)) > 0.92
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU VRAM usage above 92%"
+          description: "GPU {{ $labels.gpu }} framebuffer utilization exceeded 92% for 5 minutes."
+
+      - alert: LabelWebGpuTempHigh
+        expr: DCGM_FI_DEV_GPU_TEMP > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU temperature above 85C"
+          description: "GPU {{ $labels.gpu }} temperature stayed above 85C for 5 minutes."
+
+  - name: labelweb-api-and-backup
+    rules:
+      - alert: LabelWebBackupFailed
+        expr: labelweb_backup_last_status == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LabelWeb scheduled backup failed"
+          description: "The latest backup run exited with failure status (labelweb_backup_last_status == 0)."
+
+      - alert: LabelWebBackupStale
+        expr: (labelweb_backup_last_success_timestamp_seconds > 0 and (time() - labelweb_backup_last_success_timestamp_seconds) > 129600) or (labelweb_backup_last_run_timestamp_seconds > 0 and labelweb_backup_last_success_timestamp_seconds == 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LabelWeb backup is stale (>36h since last success)"
+          description: "No successful backup has been recorded in the last 36 hours."
+
+      - alert: LabelWebHighApiErrorRate
+        expr: (sum(rate(labelweb_http_requests_total{status_class="5xx"}[5m])) / clamp_min(sum(rate(labelweb_http_requests_total[5m])), 0.001)) > 0.05 and sum(increase(labelweb_http_requests_total[5m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Backend 5xx error rate (>5%)"
+          description: "More than 5% of backend API requests returned HTTP 5xx over the last 5 minutes."
+
+      - alert: LabelWebHighApiLatency
+        expr: histogram_quantile(0.95, sum(rate(labelweb_http_request_duration_seconds_bucket{route!~".*/sam$|.*/upload$"}[5m])) by (le)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Backend API p95 latency (>2s)"
+          description: "95th percentile API response time (excluding /sam and /upload) exceeded 2 seconds for 5 minutes."
+
+      - alert: LabelWebMedSamQueueCongested
+        expr: labelweb_medsam_queue_waiting >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MedSAM queue congested (>=10 waiting)"
+          description: "MedSAM waiting queue has held 10 or more requests for 5 minutes."

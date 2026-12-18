@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: LabelWeb Operations
+    orgId: 1
+    folder: LabelWeb
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

@@ -19,25 +19,39 @@ const minioClient = new minio.Client({
   secretKey: MINIO_SECRET_KEY
 });
 
+let originalBucketPromise = null;
 let finalMaskBucketPromise = null;
+
+async function ensurePrivateBucket(bucketName) {
+  const exists = await minioClient.bucketExists(bucketName);
+  if (!exists) {
+    await minioClient.makeBucket(bucketName);
+    console.log(`Đã tạo bucket "${bucketName}" trên MinIO`);
+  }
+  try {
+    await minioClient.setBucketPolicy(bucketName, '');
+  } catch (policyErr) {
+    const code = policyErr?.code || '';
+    if (code !== 'NoSuchBucketPolicy' && policyErr?.statusCode !== 404) {
+      console.warn(`Không thể đặt bucket policy private cho ${bucketName}:`, policyErr.message);
+    }
+  }
+  return bucketName;
+}
+
+async function ensureOriginalBucket() {
+  if (!originalBucketPromise) {
+    originalBucketPromise = ensurePrivateBucket(BUCKET_NAME).catch((err) => {
+      originalBucketPromise = null;
+      throw err;
+    });
+  }
+  return originalBucketPromise;
+}
 
 async function ensureFinalMaskBucket() {
   if (!finalMaskBucketPromise) {
-    finalMaskBucketPromise = (async () => {
-      const exists = await minioClient.bucketExists(FINAL_MASK_BUCKET);
-      if (!exists) {
-        await minioClient.makeBucket(FINAL_MASK_BUCKET);
-      }
-      try {
-        await minioClient.setBucketPolicy(FINAL_MASK_BUCKET, '');
-      } catch (policyErr) {
-        const code = policyErr?.code || '';
-        if (code !== 'NoSuchBucketPolicy' && policyErr?.statusCode !== 404) {
-          console.warn('Không thể đặt bucket policy private cho final-masks:', policyErr.message);
-        }
-      }
-      return FINAL_MASK_BUCKET;
-    })().catch((err) => {
+    finalMaskBucketPromise = ensurePrivateBucket(FINAL_MASK_BUCKET).catch((err) => {
       finalMaskBucketPromise = null;
       throw err;
     });
@@ -45,4 +59,27 @@ async function ensureFinalMaskBucket() {
   return finalMaskBucketPromise;
 }
 
-module.exports = { minioClient, BUCKET_NAME, FINAL_MASK_BUCKET, ensureFinalMaskBucket };
+async function checkMinioHealth(timeoutMs = 3000) {
+  let timer;
+  try {
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('MinIO health timeout')), timeoutMs);
+      timer.unref?.();
+    });
+    await Promise.race([minioClient.bucketExists(BUCKET_NAME), timeoutPromise]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+module.exports = {
+  minioClient,
+  BUCKET_NAME,
+  FINAL_MASK_BUCKET,
+  ensureOriginalBucket,
+  ensureFinalMaskBucket,
+  checkMinioHealth
+};

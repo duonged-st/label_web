@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import tempfile
+import threading
 from typing import Dict, Optional
 
 from PIL import Image
@@ -115,26 +116,49 @@ MINIO_CACHE_DIR = os.getenv(
     os.path.join(tempfile.gettempdir(), "ai-service-model-cache"),
 )
 
+_minio_lock = threading.Lock()
+minio_client = None
+
+
+def get_minio_client(reconnect: bool = True):
+    global minio_client
+    if Minio is None or not MINIO_ACCESS_KEY or not MINIO_SECRET_KEY:
+        return None
+    with _minio_lock:
+        if minio_client is not None and not reconnect:
+            return minio_client
+        if minio_client is not None and reconnect:
+            return minio_client
+        _minio_endpoint_str = f"{MINIO_ENDPOINT}:{MINIO_PORT}"
+        try:
+            client = Minio(
+                _minio_endpoint_str,
+                access_key=MINIO_ACCESS_KEY,
+                secret_key=MINIO_SECRET_KEY,
+                secure=MINIO_SECURE,
+            )
+            client.list_buckets()
+            print(f"[MinIO] Kết nối OK: {_minio_endpoint_str}", flush=True)
+            minio_client = client
+        except Exception as _e:
+            print(f"[MinIO] Lỗi kết nối ({_minio_endpoint_str}): {_e}", flush=True)
+            minio_client = None
+        return minio_client
+
+
 if Minio is not None and MINIO_ACCESS_KEY and MINIO_SECRET_KEY:
-    _minio_endpoint_str = f"{MINIO_ENDPOINT}:{MINIO_PORT}"
-    try:
-        minio_client = Minio(
-            _minio_endpoint_str,
-            access_key=MINIO_ACCESS_KEY,
-            secret_key=MINIO_SECRET_KEY,
-            secure=MINIO_SECURE,
-        )
-        minio_client.list_buckets()
-        print(f"[MinIO] Kết nối OK: {_minio_endpoint_str}", flush=True)
-    except Exception as _e:
-        print(f"[MinIO] Lỗi kết nối ({_minio_endpoint_str}): {_e}", flush=True)
-        minio_client = None
+    get_minio_client()
 else:
     if Minio is not None:
         print("[MinIO] Thiếu MINIO_ACCESS_KEY hoặc MINIO_SECRET_KEY; MinIO client chưa được kích hoạt.", flush=True)
-    minio_client = None
 
 os.makedirs(MINIO_CACHE_DIR, exist_ok=True)
+
+
+def _reset_minio_client() -> None:
+    global minio_client
+    with _minio_lock:
+        minio_client = None
 
 
 def download_model_file(minio_path: str) -> str:
@@ -146,24 +170,44 @@ def download_model_file(minio_path: str) -> str:
         logger.info("[MinIO] Dùng cache: %s", local_path)
         return local_path
 
-    if minio_client is None:
-        raise RuntimeError("Không có kết nối MinIO và không có cache local.")
+    last_exc = None
+    for attempt in range(2):
+        client = get_minio_client()
+        if client is None:
+            break
+        try:
+            client.stat_object(MINIO_BUCKET, minio_path)
+            client.fget_object(MINIO_BUCKET, minio_path, local_path)
+            logger.info("[MinIO] Đã tải: %s → %s", minio_path, local_path)
+            return local_path
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                _reset_minio_client()
 
-    try:
-        minio_client.stat_object(MINIO_BUCKET, minio_path)
-        minio_client.fget_object(MINIO_BUCKET, minio_path, local_path)
-        logger.info("[MinIO] Đã tải: %s → %s", minio_path, local_path)
-        return local_path
-    except Exception as exc:
-        raise RuntimeError(f"Không thể tải model từ MinIO: {exc}")
+    if last_exc is None:
+        raise RuntimeError("Không có kết nối MinIO và không có cache local.")
+    raise RuntimeError(f"Không thể tải model từ MinIO: {last_exc}")
 
 
 def fetch_image(image_key: str) -> Image.Image:
-    if minio_client is None:
+    last_exc = None
+    for attempt in range(2):
+        client = get_minio_client()
+        if client is None:
+            break
+        try:
+            response = client.get_object(MINIO_IMAGE_BUCKET, image_key)
+            try:
+                return Image.open(io.BytesIO(response.read())).convert("RGB")
+            finally:
+                response.close()
+                response.release_conn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                _reset_minio_client()
+
+    if last_exc is None:
         raise RuntimeError("MinIO chưa sẵn sàng")
-    response = minio_client.get_object(MINIO_IMAGE_BUCKET, image_key)
-    try:
-        return Image.open(io.BytesIO(response.read())).convert("RGB")
-    finally:
-        response.close()
-        response.release_conn()
+    raise last_exc

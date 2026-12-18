@@ -8,51 +8,45 @@ const { randomUUID } = require('node:crypto');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
 const { verifyAdmin } = require('../middleware/authmiddleware');
-const { minioClient, BUCKET_NAME } = require('../config/minio');
+const { minioClient, BUCKET_NAME, ensureOriginalBucket } = require('../config/minio');
 const { assignNewImagePartIds } = require('../utils/projectAccess');
 const { ensureProjectImageParts } = require('../utils/imageParts');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
+const { formatSafeError } = require('../utils/safeLog');
+const {
+  sanitizeUploadFilename,
+  createSafeTempStorage,
+  isAllowedImageUpload,
+  handleMulterUpload
+} = require('../utils/uploadSecurity');
 const router = express.Router();
 
-(async () => {
-  try {
-    const exists = await minioClient.bucketExists(BUCKET_NAME);
-    if (!exists) {
-      await minioClient.makeBucket(BUCKET_NAME);
-      console.log(`Đã tạo bucket "${BUCKET_NAME}" trên MinIO`);
-    }
-    try {
-      // Lock down bucket to private; images are served via authenticated backend routes.
-      await minioClient.setBucketPolicy(BUCKET_NAME, '');
-    } catch (policyErr) {
-      const code = policyErr?.code || '';
-      if (code !== 'NoSuchBucketPolicy' && policyErr?.statusCode !== 404) {
-        console.warn('Không thể xóa bucket policy công khai trên MinIO:', policyErr.message);
-      }
-    }
-  } catch (err) {
-    console.error('Lỗi khởi tạo MinIO bucket:', err);
-  }
-})();
+ensureOriginalBucket().catch((err) => {
+  console.error('Lỗi khởi tạo MinIO bucket:', formatSafeError(err));
+});
 
 const uploadTempDir = path.join(os.tmpdir(), 'label-web-upload-temp');
 if (!fs.existsSync(uploadTempDir)) {
   fs.mkdirSync(uploadTempDir, { recursive: true });
 }
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadTempDir),
-  filename: (req, file, cb) => {
-    const uniquePrefix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `${uniquePrefix}-${file.originalname}`);
-  }
-});
+const maxImageUploadMb = Number(process.env.MAX_IMAGE_UPLOAD_MB) || 100;
+const storage = createSafeTempStorage(uploadTempDir, 'image.png');
 
 const upload = multer({
-  storage: storage,
+  storage,
   limits: {
-    fileSize: Infinity,
+    fileSize: maxImageUploadMb * 1024 * 1024,
     files: 12000
+  },
+  fileFilter: (req, file, cb) => {
+    if (!isAllowedImageUpload(file)) {
+      return cb(Object.assign(
+        new Error('Chỉ chấp nhận tệp ảnh hợp lệ (png, jpg, jpeg, webp, gif, bmp, tif, tiff).'),
+        { status: 400 }
+      ));
+    }
+    return cb(null, true);
   }
 });
 
@@ -164,7 +158,7 @@ const rollbackDatabaseInsert = async (imageDocs) => {
   }
 };
 
-router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => {
+router.post('/upload', verifyAdmin, handleMulterUpload(upload.array('images')), async (req, res) => {
   const files = req.files || [];
 
   try {
@@ -180,11 +174,16 @@ router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => 
       return res.status(404).json({ message: 'Không tìm thấy dự án!' });
     }
 
+    await ensureOriginalBucket();
+
     // Bước 1: Upload tất cả lên MinIO
-    const uploadAttempts = files.map((file) => ({
-      file,
-      storageKey: `${randomUUID()}-${file.originalname}`
-    }));
+    const uploadAttempts = files.map((file) => {
+      const safeName = sanitizeUploadFilename(file.originalname, 'image.png');
+      return {
+        file: { ...file, originalname: safeName },
+        storageKey: `${randomUUID()}-${safeName}`
+      };
+    });
     const startedKeys = [];
     let imageDocs;
     try {
@@ -224,7 +223,7 @@ router.post('/upload', verifyAdmin, upload.array('images'), async (req, res) => 
       data: imageDocs
     });
   } catch (error) {
-    console.error('Lỗi chi tiết khi upload lên MinIO:', error);
+    console.error('Lỗi chi tiết khi upload lên MinIO:', formatSafeError(error));
     res.status(500).json({ message: 'Lỗi server khi upload ảnh' });
   } finally {
     await Promise.all(files.map((file) => unlinkSafe(file.path)));

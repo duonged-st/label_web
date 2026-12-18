@@ -1,6 +1,8 @@
 # --- RUNTIME DATA ---
 /mongo_data/
 /minio_data/
+/backups/
+/backend/logs/
 
 # --- LOCAL MODEL/TEST ARTIFACTS ---
 /dummy_model.pt

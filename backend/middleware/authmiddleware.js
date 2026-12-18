@@ -2,15 +2,17 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { normalizeRole, hasProjectAccess, getProjectPermissionEntry } = require('../utils/projectAccess');
 const { jwtSecret } = require('../config/security');
+const { formatSafeError } = require('../utils/safeLog');
 
 const verifyToken = (req, res, next) => {
-  const authHeader = req.header('Authorization');
-  const token = authHeader && authHeader.split(' ')[1];
+  const authHeader = String(req.header('Authorization') || '');
+  const match = /^\s*Bearer\s+(\S+)\s*$/i.exec(authHeader);
+  const token = match ? match[1] : null;
   if (!token) {
     return res.status(401).json({ message: 'Từ chối truy cập! Vui lòng đăng nhập.' });
   }
   try {
-    const decoded = jwt.verify(token, jwtSecret);
+    const decoded = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
 
     User.findById(decoded.userId)
       .select('username role allowedProjects projectPermissions labelingShuffleSeed')
@@ -31,10 +33,10 @@ const verifyToken = (req, res, next) => {
         return next();
       })
       .catch((error) => {
-        console.error('Lỗi tải thông tin user từ token:', error);
+        console.error('Lỗi tải thông tin user từ token:', formatSafeError(error));
         return res.status(500).json({ message: 'Lỗi server khi xác thực người dùng' });
       });
-  } catch (error) {
+  } catch {
     return res.status(403).json({ message: 'Token không hợp lệ hoặc đã hết hạn!' });
   }
 };

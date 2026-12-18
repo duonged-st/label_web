@@ -235,6 +235,10 @@ Specialized technical and workflow guides live under `docs/`:
 * [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) — 2D segmentation tools, raster/16-bit PNG export, multi-rater consensus review, Final Mask approval, and MedSAM setup.
 * [Assignment & Review Workflow](docs/WORKFLOW.md) — roles, job assignment, review/revision cycle, overview metrics, and activity logging.
 * [Classification CSV Export Format](docs/CLASSIFICATION_EXPORT.md) — column schema and aggregation rules for Classification CSV exports.
+* [Operations & Incident Runbook](docs/OPERATIONS.md) — startup order, healthchecks, log rotation, safe rollback, and troubleshooting.
+* [Backup & Restore Guide](docs/BACKUP_RESTORE.md) — automated MongoDB + MinIO backup schedule, encryption, retention policy, dry-run, and manual restore.
+* [Security & Medical Image De-identification](docs/SECURITY_AND_PRIVACY.md) — rate limiting, security headers, upload validation, log hygiene, and medical image anonymization checklist.
+* [Monitoring & Alerting Guide](docs/MONITORING.md) — optional Prometheus, Grafana, Alertmanager, cAdvisor, Node Exporter, and NVIDIA DCGM profiles.
 
 ## Project Structure
 
@@ -245,9 +249,17 @@ label_web/
 │       ├── ci.yml          # Automated tests and frontend build
 │       └── publish.yml     # Stage 1 CD: build and push Docker images
 ├── docs/                   # Specialized feature and workflow documentation
+│   ├── BACKUP_RESTORE.md
 │   ├── CLASSIFICATION_EXPORT.md
+│   ├── MONITORING.md
+│   ├── OPERATIONS.md
+│   ├── SECURITY_AND_PRIVACY.md
 │   ├── SEGMENTATION.md
 │   └── WORKFLOW.md
+├── ops/                    # Optional operations stack (backup scripts & monitoring configs)
+│   ├── backup/
+│   ├── monitoring/
+│   └── scripts/
 ├── frontend/               # React UI, built and served by Nginx
 │   └── src/
 │       ├── components/     # Shared UI components (Navigation, AuthImage, Jobs)
@@ -283,6 +295,7 @@ label_web/
 │   ├── medsam_vendor/
 │   └── service/            # Runtime, model loaders, inference, cache, API
 ├── docker-compose.yml      # Local multi-service environment
+├── docker-compose.ops.yml  # Optional backup & monitoring profiles
 └── docker-compose.prod.yml # Production/prebuilt Docker Hub stack
 ```
 

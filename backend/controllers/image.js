@@ -1,6 +1,7 @@
 const express = require('express');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const imageService = require('../services/image/imageService');
+const { formatSafeError } = require('../utils/safeLog');
 
 const router = express.Router();
 
@@ -51,7 +52,7 @@ router.get('/images/:id/file', async (req, res) => {
     };
     res.once('close', cleanup);
     stream.on('error', (streamError) => {
-      console.error('Lỗi stream ảnh từ MinIO:', streamError);
+      console.error('Lỗi stream ảnh từ MinIO:', formatSafeError(streamError));
       if (!res.headersSent) {
         res.status(500).json({ message: 'Không thể tải tệp ảnh.' });
       } else {
@@ -63,7 +64,7 @@ router.get('/images/:id/file', async (req, res) => {
     if (error.status) {
       return res.status(error.status).json({ message: error.message });
     }
-    console.error('Lỗi tải tệp ảnh:', error);
+    console.error('Lỗi tải tệp ảnh:', formatSafeError(error));
     if (!res.headersSent) {
       return res.status(500).json({ message: 'Lỗi server khi tải ảnh.' });
     }

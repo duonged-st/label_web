@@ -63,6 +63,7 @@ jobs:
       promote_services: ${{ steps.detect.outputs.promote_services }}
       has_promotes: ${{ steps.detect.outputs.has_promotes }}
       skipped_services: ${{ steps.detect.outputs.skipped_services }}
+      service_plan: ${{ steps.detect.outputs.service_plan }}
     steps:
       - name: Validate Docker Hub secrets
         shell: bash
@@ -72,6 +73,10 @@ jobs:
         run: |
           if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
             echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN repository secret."
+            exit 1
+          fi
+          if [[ "$DOCKERHUB_USERNAME" =~ [[:space:]/] ]]; then
+            echo "::error::DOCKERHUB_USERNAME must be a valid Docker Hub namespace without whitespace or slashes."
             exit 1
           fi
 
@@ -207,6 +212,7 @@ jobs:
           SHORT_SHA: ${{ steps.resolve.outputs.short_sha }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           RELEASE_VERSION: ${{ steps.resolve.outputs.release_version }}
+          TAG_LATEST: ${{ steps.resolve.outputs.tag_latest }}
           IS_MAIN_HEAD: ${{ steps.resolve.outputs.is_main_head }}
           REQUESTED_SERVICES: ${{ steps.resolve.outputs.requested_services }}
         run: |
@@ -214,15 +220,102 @@ jobs:
 
           NAMESPACE="${DOCKERHUB_USERNAME,,}"
           SERVICES=("frontend" "backend" "ai-service")
+          TARGET_OS="linux"
+          TARGET_ARCH="amd64"
 
-          if [[ -n "$RELEASE_VERSION" ]]; then
-            for svc in "${SERVICES[@]}"; do
-              if docker buildx imagetools inspect "${NAMESPACE}/labelweb-${svc}:${RELEASE_VERSION}" >/dev/null 2>&1; then
-                echo "::error::Image tag ${NAMESPACE}/labelweb-${svc}:${RELEASE_VERSION} already exists on Docker Hub. Release version tags cannot be overwritten."
-                exit 1
+          inspect_image_digest() {
+            local ref="$1"
+            local out err_file err_msg sanitized_err rc is_index digest img_os img_arch
+
+            err_file="$(mktemp)"
+            set +e
+            out="$(docker buildx imagetools inspect --format '{"manifest":{{json .Manifest}},"image":{{json .Image}}}' "$ref" 2>"$err_file")"
+            rc=$?
+            set -e
+
+            if [[ $rc -ne 0 ]]; then
+              err_msg="$(tr '\n\r\t' '   ' < "$err_file" | tr -s ' ' | sed 's/^ //; s/ $//')"
+              rm -f "$err_file"
+              sanitized_err="${err_msg,,}"
+              sanitized_err="${sanitized_err//docker.io\/${ref,,}/<ref>}"
+              sanitized_err="${sanitized_err//${ref,,}/<ref>}"
+
+              if [[ "$sanitized_err" == *"toomanyrequests"* || "$sanitized_err" == *"too many requests"* || "$sanitized_err" == *"rate limit"* || "$sanitized_err" == *"429"* ]]; then
+                echo "::error::Docker Hub rate limit while inspecting ${ref}: ${err_msg}" >&2
+                return 2
               fi
-            done
-          fi
+              if [[ "$sanitized_err" == *"unauthorized"* || "$sanitized_err" == *"authentication required"* || "$sanitized_err" == *"incorrect username"* || "$sanitized_err" == *"insufficient_scope"* || "$sanitized_err" == *"authorization failed"* || "$sanitized_err" == *"pull access denied"* || "$sanitized_err" == *"requested access to the resource is denied"* || "$sanitized_err" == *"forbidden"* || "$sanitized_err" == *"401"* || "$sanitized_err" == *"403"* ]]; then
+                echo "::error::Docker Hub authentication/authorization error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"failed to do request"* || "$sanitized_err" == *"dial tcp"* || "$sanitized_err" == *"no such host"* || "$sanitized_err" == *"i/o timeout"* || "$sanitized_err" == *"context deadline exceeded"* || "$sanitized_err" == *"connection refused"* || "$sanitized_err" == *"connection reset"* || "$sanitized_err" == *"tls handshake"* || "$sanitized_err" == *"unexpected eof"* || "$sanitized_err" == *": eof"* || "$sanitized_err" == *"temporary failure"* || "$sanitized_err" == *"server misbehaving"* || "$sanitized_err" == *"status 50"* || "$sanitized_err" == *"500 "* || "$sanitized_err" == *"502 "* || "$sanitized_err" == *"503 "* || "$sanitized_err" == *"504 "* ]]; then
+                echo "::error::Network or Docker Hub registry error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"<ref>: not found"* || "$sanitized_err" == *": not found"* || "$sanitized_err" == *"manifest unknown"* || "$sanitized_err" == *"manifest_unknown"* || "$sanitized_err" == *"name unknown"* || "$sanitized_err" == *"name_unknown"* || "$sanitized_err" == *"404 not found"* ]]; then
+                return 3
+              fi
+
+              echo "::error::Unexpected error inspecting ${ref}: ${err_msg:-exit code ${rc}}" >&2
+              return 2
+            fi
+            rm -f "$err_file"
+
+            if ! jq -e . >/dev/null 2>&1 <<< "$out"; then
+              echo "::error::Failed to parse manifest inspection JSON for ${ref}." >&2
+              return 2
+            fi
+
+            is_index="$(jq -r 'if (.manifest.manifests | type == "array") then "true" else "false" end' <<< "$out")"
+            if [[ "$is_index" == "true" ]]; then
+              digest="$(jq -r --arg os "$TARGET_OS" --arg arch "$TARGET_ARCH" '
+                [.manifest.manifests[]
+                  | select(
+                      .platform.os == $os
+                      and .platform.architecture == $arch
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest
+                ] | first // ""
+              ' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Image ${ref} is a manifest list/index without a ${TARGET_OS}/${TARGET_ARCH} manifest." >&2
+                return 2
+              fi
+            else
+              img_os="$(jq -r 'if (.image | type == "object") then (.image.os // "") else "" end' <<< "$out")"
+              img_arch="$(jq -r 'if (.image | type == "object") then (.image.architecture // "") else "" end' <<< "$out")"
+              if [[ -n "$img_os" && -n "$img_arch" && ( "$img_os" != "$TARGET_OS" || "$img_arch" != "$TARGET_ARCH" ) ]]; then
+                echo "::error::Image ${ref} targets ${img_os}/${img_arch}, expected ${TARGET_OS}/${TARGET_ARCH}." >&2
+                return 2
+              fi
+              digest="$(jq -r '.manifest.digest // ""' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Could not extract manifest digest for ${ref}." >&2
+                return 2
+              fi
+            fi
+
+            printf '%s\n' "$digest"
+            return 0
+          }
+
+          resolve_optional_digest() {
+            local ref="$1"
+            local result rc
+            set +e
+            result="$(inspect_image_digest "$ref")"
+            rc=$?
+            set -e
+            if [[ $rc -eq 0 ]]; then
+              printf '%s\n' "$result"
+              return 0
+            elif [[ $rc -eq 3 ]]; then
+              return 0
+            else
+              return "$rc"
+            fi
+          }
 
           force_all_on_auto="false"
           changed_files=""
@@ -252,56 +345,137 @@ jobs:
           build_list=()
           promote_list=()
           skipped_list=()
+          service_plan_list=()
+          has_conflict="false"
+
+          record_plan() {
+            local svc="$1" action="$2" source_tag="$3" had_sha="$4" reason="$5"
+            service_plan_list+=("$(jq -cn \
+              --arg service "$svc" \
+              --arg action "$action" \
+              --arg source_tag "$source_tag" \
+              --argjson had_sha "$had_sha" \
+              --arg reason "$reason" \
+              '{service: $service, action: $action, source_tag: $source_tag, had_sha: $had_sha, reason: $reason}')")
+          }
 
           for svc in "${SERVICES[@]}"; do
             image="${NAMESPACE}/labelweb-${svc}"
 
-            has_sha="false"
-            if docker buildx imagetools inspect "${image}:sha-${SHORT_SHA}" >/dev/null 2>&1; then
-              has_sha="true"
+            if ! sha_digest="$(resolve_optional_digest "${image}:sha-${SHORT_SHA}")"; then
+              exit 1
             fi
-
-            has_latest="false"
-            if docker buildx imagetools inspect "${image}:latest" >/dev/null 2>&1; then
-              has_latest="true"
+            if ! latest_digest="$(resolve_optional_digest "${image}:latest")"; then
+              exit 1
             fi
-
-            if [[ "$REQUESTED_SERVICES" == "all" ]]; then
-              build_list+=("$svc")
-            elif [[ "$REQUESTED_SERVICES" == "$svc" ]]; then
-              build_list+=("$svc")
-            elif [[ "$REQUESTED_SERVICES" != "auto" ]]; then
-              if [[ -n "$RELEASE_VERSION" ]]; then
-                if [[ "$has_sha" == "true" ]]; then
-                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
-                elif [[ "$IS_MAIN_HEAD" == "true" && "$has_latest" == "true" ]]; then
-                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
-                else
-                  build_list+=("$svc")
-                fi
-              else
-                skipped_list+=("$svc")
+            rel_digest=""
+            if [[ -n "$RELEASE_VERSION" ]]; then
+              if ! rel_digest="$(resolve_optional_digest "${image}:${RELEASE_VERSION}")"; then
+                exit 1
               fi
-            else
-              if [[ "$IS_MAIN_HEAD" != "true" ]]; then
-                if [[ "$has_sha" == "true" ]]; then
-                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
-                else
-                  build_list+=("$svc")
+            fi
+
+            had_sha="false"
+            if [[ -n "$sha_digest" ]]; then
+              had_sha="true"
+            fi
+
+            svc_changed="false"
+            if [[ "$force_all_on_auto" == "true" ]] || is_service_changed "$svc"; then
+              svc_changed="true"
+            fi
+
+            if [[ -n "$RELEASE_VERSION" && -n "$rel_digest" ]]; then
+              if [[ -n "$sha_digest" ]]; then
+                if [[ "$rel_digest" != "$sha_digest" ]]; then
+                  echo "::error::Image tag ${image}:${RELEASE_VERSION} already exists with digest ${rel_digest}, which differs from ${image}:sha-${SHORT_SHA} (${sha_digest}). Release version tags cannot be overwritten."
+                  has_conflict="true"
+                  continue
                 fi
-              else
-                if [[ -n "$RELEASE_VERSION" && "$has_sha" == "true" ]]; then
+                if [[ "$TAG_LATEST" == "true" && "$latest_digest" != "$rel_digest" ]]; then
                   promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
-                elif [[ "$force_all_on_auto" == "true" ]] || is_service_changed "$svc" || [[ "$has_latest" != "true" ]]; then
-                  build_list+=("$svc")
-                elif [[ -n "$RELEASE_VERSION" ]]; then
-                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "sha-${SHORT_SHA}" "$had_sha" "release tag ${RELEASE_VERSION} already matches sha-${SHORT_SHA}; updating latest"
                 else
                   skipped_list+=("$svc")
+                  record_plan "$svc" "skip" "" "$had_sha" "release tag ${RELEASE_VERSION} already published with matching digest"
+                fi
+              elif [[ "$IS_MAIN_HEAD" == "true" && "$svc_changed" != "true" && "$REQUESTED_SERVICES" != "all" && "$REQUESTED_SERVICES" != "$svc" && -n "$latest_digest" ]]; then
+                if [[ "$rel_digest" == "$latest_digest" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "${RELEASE_VERSION}" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "${RELEASE_VERSION}" "$had_sha" "release tag ${RELEASE_VERSION} matches latest; backfilling sha-${SHORT_SHA}"
+                else
+                  echo "::error::Image tag ${image}:${RELEASE_VERSION} already exists with digest ${rel_digest}, which differs from ${image}:latest (${latest_digest}). Release version tags cannot be overwritten."
+                  has_conflict="true"
+                  continue
+                fi
+              else
+                echo "::error::Image tag ${image}:${RELEASE_VERSION} already exists (${rel_digest}), but ${image}:sha-${SHORT_SHA} does not exist to verify digest match. Release version tags cannot be overwritten."
+                has_conflict="true"
+                continue
+              fi
+            elif [[ -n "$RELEASE_VERSION" ]]; then
+              if [[ "$REQUESTED_SERVICES" == "all" || "$REQUESTED_SERVICES" == "$svc" ]]; then
+                build_list+=("$svc")
+                record_plan "$svc" "build" "" "$had_sha" "requested build for release ${RELEASE_VERSION}"
+              elif [[ "$REQUESTED_SERVICES" != "auto" ]]; then
+                if [[ -n "$sha_digest" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "sha-${SHORT_SHA}" "$had_sha" "promoting sha-${SHORT_SHA} to ${RELEASE_VERSION}"
+                elif [[ "$IS_MAIN_HEAD" == "true" && -n "$latest_digest" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "latest" "$had_sha" "promoting latest to ${RELEASE_VERSION}"
+                else
+                  build_list+=("$svc")
+                  record_plan "$svc" "build" "" "$had_sha" "missing existing image for release ${RELEASE_VERSION}"
+                fi
+              else
+                if [[ -n "$sha_digest" ]]; then
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "sha-${SHORT_SHA}" "$had_sha" "promoting sha-${SHORT_SHA} to ${RELEASE_VERSION}"
+                elif [[ "$IS_MAIN_HEAD" != "true" ]]; then
+                  build_list+=("$svc")
+                  record_plan "$svc" "build" "" "$had_sha" "building non-head commit for release ${RELEASE_VERSION}"
+                elif [[ "$svc_changed" == "true" || -z "$latest_digest" ]]; then
+                  build_list+=("$svc")
+                  record_plan "$svc" "build" "" "$had_sha" "changed service or missing latest for release ${RELEASE_VERSION}"
+                else
+                  promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "latest" '{service: $service, source_tag: $source_tag}')")
+                  record_plan "$svc" "promote" "latest" "$had_sha" "promoting unchanged latest to ${RELEASE_VERSION}"
+                fi
+              fi
+            else
+              if [[ "$REQUESTED_SERVICES" == "all" || "$REQUESTED_SERVICES" == "$svc" ]]; then
+                build_list+=("$svc")
+                record_plan "$svc" "build" "" "$had_sha" "explicitly requested build"
+              elif [[ "$REQUESTED_SERVICES" != "auto" ]]; then
+                skipped_list+=("$svc")
+                record_plan "$svc" "skip" "" "$had_sha" "not selected in workflow_dispatch"
+              else
+                if [[ -n "$sha_digest" ]]; then
+                  if [[ "$TAG_LATEST" == "true" && "$latest_digest" != "$sha_digest" ]]; then
+                    promote_list+=("$(jq -cn --arg service "$svc" --arg source_tag "sha-${SHORT_SHA}" '{service: $service, source_tag: $source_tag}')")
+                    record_plan "$svc" "promote" "sha-${SHORT_SHA}" "$had_sha" "sha-${SHORT_SHA} already built; updating latest"
+                  else
+                    skipped_list+=("$svc")
+                    record_plan "$svc" "skip" "" "$had_sha" "sha-${SHORT_SHA} already published"
+                  fi
+                elif [[ "$IS_MAIN_HEAD" != "true" ]]; then
+                  build_list+=("$svc")
+                  record_plan "$svc" "build" "" "$had_sha" "building non-head commit"
+                elif [[ "$svc_changed" == "true" || -z "$latest_digest" ]]; then
+                  build_list+=("$svc")
+                  record_plan "$svc" "build" "" "$had_sha" "changed service or missing latest"
+                else
+                  skipped_list+=("$svc")
+                  record_plan "$svc" "skip" "" "$had_sha" "unchanged since base commit"
                 fi
               fi
             fi
           done
+
+          if [[ "$has_conflict" == "true" ]]; then
+            exit 1
+          fi
 
           if [[ ${#build_list[@]} -gt 0 ]]; then
             build_json="$(printf '%s\n' "${build_list[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
@@ -325,17 +499,25 @@ jobs:
             skipped_json="[]"
           fi
 
+          if [[ ${#service_plan_list[@]} -gt 0 ]]; then
+            service_plan_json="$(printf '%s\n' "${service_plan_list[@]}" | jq -sc '.')"
+          else
+            service_plan_json="[]"
+          fi
+
           {
             echo "build_services=${build_json}"
             echo "has_builds=${has_builds}"
             echo "promote_services=${promote_json}"
             echo "has_promotes=${has_promotes}"
             echo "skipped_services=${skipped_json}"
+            echo "service_plan=${service_plan_json}"
           } >> "$GITHUB_OUTPUT"
 
           echo "build_services=${build_json}"
           echo "promote_services=${promote_json}"
           echo "skipped_services=${skipped_json}"
+          echo "service_plan=${service_plan_json}"
 
   build-and-push:
     name: Build & Push (${{ matrix.service }})
@@ -384,6 +566,108 @@ jobs:
             org.opencontainers.image.revision=${{ needs.plan.outputs.target_sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
+      - name: Verify release tag is not overwritten
+        if: ${{ needs.plan.outputs.release_version != '' }}
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          SERVICE: ${{ matrix.service }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          IMAGE="${DOCKERHUB_USERNAME,,}/labelweb-${SERVICE}"
+          TARGET_OS="linux"
+          TARGET_ARCH="amd64"
+
+          inspect_image_digest() {
+            local ref="$1"
+            local out err_file err_msg sanitized_err rc is_index digest img_os img_arch
+
+            err_file="$(mktemp)"
+            set +e
+            out="$(docker buildx imagetools inspect --format '{"manifest":{{json .Manifest}},"image":{{json .Image}}}' "$ref" 2>"$err_file")"
+            rc=$?
+            set -e
+
+            if [[ $rc -ne 0 ]]; then
+              err_msg="$(tr '\n\r\t' '   ' < "$err_file" | tr -s ' ' | sed 's/^ //; s/ $//')"
+              rm -f "$err_file"
+              sanitized_err="${err_msg,,}"
+              sanitized_err="${sanitized_err//docker.io\/${ref,,}/<ref>}"
+              sanitized_err="${sanitized_err//${ref,,}/<ref>}"
+
+              if [[ "$sanitized_err" == *"toomanyrequests"* || "$sanitized_err" == *"too many requests"* || "$sanitized_err" == *"rate limit"* || "$sanitized_err" == *"429"* ]]; then
+                echo "::error::Docker Hub rate limit while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"unauthorized"* || "$sanitized_err" == *"authentication required"* || "$sanitized_err" == *"incorrect username"* || "$sanitized_err" == *"insufficient_scope"* || "$sanitized_err" == *"authorization failed"* || "$sanitized_err" == *"pull access denied"* || "$sanitized_err" == *"requested access to the resource is denied"* || "$sanitized_err" == *"forbidden"* || "$sanitized_err" == *"401"* || "$sanitized_err" == *"403"* ]]; then
+                echo "::error::Docker Hub authentication/authorization error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"failed to do request"* || "$sanitized_err" == *"dial tcp"* || "$sanitized_err" == *"no such host"* || "$sanitized_err" == *"i/o timeout"* || "$sanitized_err" == *"context deadline exceeded"* || "$sanitized_err" == *"connection refused"* || "$sanitized_err" == *"connection reset"* || "$sanitized_err" == *"tls handshake"* || "$sanitized_err" == *"unexpected eof"* || "$sanitized_err" == *": eof"* || "$sanitized_err" == *"temporary failure"* || "$sanitized_err" == *"server misbehaving"* || "$sanitized_err" == *"status 50"* || "$sanitized_err" == *"500 "* || "$sanitized_err" == *"502 "* || "$sanitized_err" == *"503 "* || "$sanitized_err" == *"504 "* ]]; then
+                echo "::error::Network or Docker Hub registry error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"<ref>: not found"* || "$sanitized_err" == *": not found"* || "$sanitized_err" == *"manifest unknown"* || "$sanitized_err" == *"manifest_unknown"* || "$sanitized_err" == *"name unknown"* || "$sanitized_err" == *"name_unknown"* || "$sanitized_err" == *"404 not found"* ]]; then
+                return 3
+              fi
+
+              echo "::error::Unexpected error inspecting ${ref}: ${err_msg:-exit code ${rc}}" >&2
+              return 2
+            fi
+            rm -f "$err_file"
+
+            if ! jq -e . >/dev/null 2>&1 <<< "$out"; then
+              echo "::error::Failed to parse manifest inspection JSON for ${ref}." >&2
+              return 2
+            fi
+
+            is_index="$(jq -r 'if (.manifest.manifests | type == "array") then "true" else "false" end' <<< "$out")"
+            if [[ "$is_index" == "true" ]]; then
+              digest="$(jq -r --arg os "$TARGET_OS" --arg arch "$TARGET_ARCH" '
+                [.manifest.manifests[]
+                  | select(
+                      .platform.os == $os
+                      and .platform.architecture == $arch
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest
+                ] | first // ""
+              ' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Image ${ref} is a manifest list/index without a ${TARGET_OS}/${TARGET_ARCH} manifest." >&2
+                return 2
+              fi
+            else
+              img_os="$(jq -r 'if (.image | type == "object") then (.image.os // "") else "" end' <<< "$out")"
+              img_arch="$(jq -r 'if (.image | type == "object") then (.image.architecture // "") else "" end' <<< "$out")"
+              if [[ -n "$img_os" && -n "$img_arch" && ( "$img_os" != "$TARGET_OS" || "$img_arch" != "$TARGET_ARCH" ) ]]; then
+                echo "::error::Image ${ref} targets ${img_os}/${img_arch}, expected ${TARGET_OS}/${TARGET_ARCH}." >&2
+                return 2
+              fi
+              digest="$(jq -r '.manifest.digest // ""' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Could not extract manifest digest for ${ref}." >&2
+                return 2
+              fi
+            fi
+
+            printf '%s\n' "$digest"
+            return 0
+          }
+
+          set +e
+          existing_digest="$(inspect_image_digest "${IMAGE}:${RELEASE_VERSION}")"
+          rc=$?
+          set -e
+          if [[ $rc -eq 0 ]]; then
+            echo "::error::Image tag ${IMAGE}:${RELEASE_VERSION} already exists on Docker Hub (linux/amd64 digest ${existing_digest}). Refusing to overwrite during build."
+            exit 1
+          elif [[ $rc -ne 3 ]]; then
+            echo "::error::Unable to verify whether ${IMAGE}:${RELEASE_VERSION} exists on Docker Hub; aborting build to avoid overwriting a release tag."
+            exit 1
+          fi
+
       - name: Build and push image
         uses: docker/build-push-action@v7
         with:
@@ -431,52 +715,283 @@ jobs:
 
           NAMESPACE="${DOCKERHUB_USERNAME,,}"
           IMAGE="${NAMESPACE}/labelweb-${SERVICE}"
+          TARGET_OS="linux"
+          TARGET_ARCH="amd64"
 
-          if [[ -n "$RELEASE_VERSION" ]] && docker buildx imagetools inspect "${IMAGE}:${RELEASE_VERSION}" >/dev/null 2>&1; then
-            echo "::error::Image tag ${IMAGE}:${RELEASE_VERSION} already exists on Docker Hub. Refusing to overwrite."
+          inspect_image_digest() {
+            local ref="$1"
+            local out err_file err_msg sanitized_err rc is_index digest img_os img_arch
+
+            err_file="$(mktemp)"
+            set +e
+            out="$(docker buildx imagetools inspect --format '{"manifest":{{json .Manifest}},"image":{{json .Image}}}' "$ref" 2>"$err_file")"
+            rc=$?
+            set -e
+
+            if [[ $rc -ne 0 ]]; then
+              err_msg="$(tr '\n\r\t' '   ' < "$err_file" | tr -s ' ' | sed 's/^ //; s/ $//')"
+              rm -f "$err_file"
+              sanitized_err="${err_msg,,}"
+              sanitized_err="${sanitized_err//docker.io\/${ref,,}/<ref>}"
+              sanitized_err="${sanitized_err//${ref,,}/<ref>}"
+
+              if [[ "$sanitized_err" == *"toomanyrequests"* || "$sanitized_err" == *"too many requests"* || "$sanitized_err" == *"rate limit"* || "$sanitized_err" == *"429"* ]]; then
+                echo "::error::Docker Hub rate limit while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"unauthorized"* || "$sanitized_err" == *"authentication required"* || "$sanitized_err" == *"incorrect username"* || "$sanitized_err" == *"insufficient_scope"* || "$sanitized_err" == *"authorization failed"* || "$sanitized_err" == *"pull access denied"* || "$sanitized_err" == *"requested access to the resource is denied"* || "$sanitized_err" == *"forbidden"* || "$sanitized_err" == *"401"* || "$sanitized_err" == *"403"* ]]; then
+                echo "::error::Docker Hub authentication/authorization error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"failed to do request"* || "$sanitized_err" == *"dial tcp"* || "$sanitized_err" == *"no such host"* || "$sanitized_err" == *"i/o timeout"* || "$sanitized_err" == *"context deadline exceeded"* || "$sanitized_err" == *"connection refused"* || "$sanitized_err" == *"connection reset"* || "$sanitized_err" == *"tls handshake"* || "$sanitized_err" == *"unexpected eof"* || "$sanitized_err" == *": eof"* || "$sanitized_err" == *"temporary failure"* || "$sanitized_err" == *"server misbehaving"* || "$sanitized_err" == *"status 50"* || "$sanitized_err" == *"500 "* || "$sanitized_err" == *"502 "* || "$sanitized_err" == *"503 "* || "$sanitized_err" == *"504 "* ]]; then
+                echo "::error::Network or Docker Hub registry error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"<ref>: not found"* || "$sanitized_err" == *": not found"* || "$sanitized_err" == *"manifest unknown"* || "$sanitized_err" == *"manifest_unknown"* || "$sanitized_err" == *"name unknown"* || "$sanitized_err" == *"name_unknown"* || "$sanitized_err" == *"404 not found"* ]]; then
+                return 3
+              fi
+
+              echo "::error::Unexpected error inspecting ${ref}: ${err_msg:-exit code ${rc}}" >&2
+              return 2
+            fi
+            rm -f "$err_file"
+
+            if ! jq -e . >/dev/null 2>&1 <<< "$out"; then
+              echo "::error::Failed to parse manifest inspection JSON for ${ref}." >&2
+              return 2
+            fi
+
+            is_index="$(jq -r 'if (.manifest.manifests | type == "array") then "true" else "false" end' <<< "$out")"
+            if [[ "$is_index" == "true" ]]; then
+              digest="$(jq -r --arg os "$TARGET_OS" --arg arch "$TARGET_ARCH" '
+                [.manifest.manifests[]
+                  | select(
+                      .platform.os == $os
+                      and .platform.architecture == $arch
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest
+                ] | first // ""
+              ' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Image ${ref} is a manifest list/index without a ${TARGET_OS}/${TARGET_ARCH} manifest." >&2
+                return 2
+              fi
+            else
+              img_os="$(jq -r 'if (.image | type == "object") then (.image.os // "") else "" end' <<< "$out")"
+              img_arch="$(jq -r 'if (.image | type == "object") then (.image.architecture // "") else "" end' <<< "$out")"
+              if [[ -n "$img_os" && -n "$img_arch" && ( "$img_os" != "$TARGET_OS" || "$img_arch" != "$TARGET_ARCH" ) ]]; then
+                echo "::error::Image ${ref} targets ${img_os}/${img_arch}, expected ${TARGET_OS}/${TARGET_ARCH}." >&2
+                return 2
+              fi
+              digest="$(jq -r '.manifest.digest // ""' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Could not extract manifest digest for ${ref}." >&2
+                return 2
+              fi
+            fi
+
+            printf '%s\n' "$digest"
+            return 0
+          }
+
+          resolve_optional_digest() {
+            local ref="$1"
+            local result rc
+            set +e
+            result="$(inspect_image_digest "$ref")"
+            rc=$?
+            set -e
+            if [[ $rc -eq 0 ]]; then
+              printf '%s\n' "$result"
+              return 0
+            elif [[ $rc -eq 3 ]]; then
+              return 0
+            else
+              return "$rc"
+            fi
+          }
+
+          set +e
+          source_digest="$(inspect_image_digest "${IMAGE}:${SOURCE_TAG}")"
+          source_rc=$?
+          set -e
+          if [[ $source_rc -eq 3 ]]; then
+            echo "::error::Source image ${IMAGE}:${SOURCE_TAG} not found on Docker Hub."
             exit 1
+          elif [[ $source_rc -ne 0 ]]; then
+            exit 1
+          fi
+
+          if ! sha_digest="$(resolve_optional_digest "${IMAGE}:sha-${SHORT_SHA}")"; then
+            exit 1
+          fi
+          if ! latest_digest="$(resolve_optional_digest "${IMAGE}:latest")"; then
+            exit 1
+          fi
+          rel_digest=""
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            if ! rel_digest="$(resolve_optional_digest "${IMAGE}:${RELEASE_VERSION}")"; then
+              exit 1
+            fi
           fi
 
           TAG_ARGS=()
           if [[ -n "$RELEASE_VERSION" ]]; then
-            TAG_ARGS+=(-t "${IMAGE}:${RELEASE_VERSION}")
+            if [[ -n "$rel_digest" ]]; then
+              if [[ "$rel_digest" != "$source_digest" ]]; then
+                echo "::error::Image tag ${IMAGE}:${RELEASE_VERSION} already exists with digest ${rel_digest}, which differs from ${IMAGE}:${SOURCE_TAG} (${source_digest}). Refusing to overwrite."
+                exit 1
+              fi
+              echo "Release tag ${IMAGE}:${RELEASE_VERSION} already points to ${source_digest}; skipping release tag."
+            else
+              TAG_ARGS+=(-t "${IMAGE}:${RELEASE_VERSION}")
+            fi
           fi
-          if [[ "$SOURCE_TAG" != "sha-${SHORT_SHA}" ]]; then
+          if [[ "$SOURCE_TAG" != "sha-${SHORT_SHA}" && "$sha_digest" != "$source_digest" ]]; then
             TAG_ARGS+=(-t "${IMAGE}:sha-${SHORT_SHA}")
           fi
-          if [[ "$TAG_LATEST" == "true" && "$SOURCE_TAG" != "latest" ]]; then
+          if [[ "$TAG_LATEST" == "true" && "$SOURCE_TAG" != "latest" && "$latest_digest" != "$source_digest" ]]; then
             TAG_ARGS+=(-t "${IMAGE}:latest")
           fi
 
           if [[ ${#TAG_ARGS[@]} -eq 0 ]]; then
-            echo "No new tags required for ${IMAGE} (source ${SOURCE_TAG})."
+            echo "All target tags for ${IMAGE} already match ${SOURCE_TAG} (${source_digest})."
             exit 0
           fi
 
-          docker buildx imagetools create "${TAG_ARGS[@]}" "${IMAGE}:${SOURCE_TAG}"
+          docker buildx imagetools create --prefer-index=false "${TAG_ARGS[@]}" "${IMAGE}:${SOURCE_TAG}"
 
   summary:
     name: Publish summary
     needs: [plan, build-and-push, promote-release]
-    if: >-
-      needs.plan.result == 'success' &&
-      (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') &&
-      (needs.promote-release.result == 'success' || needs.promote-release.result == 'skipped')
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Write workflow summary
         shell: bash
         env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
           SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
           BASE_SHA: ${{ needs.plan.outputs.base_sha }}
           RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
           TAG_LATEST: ${{ needs.plan.outputs.tag_latest }}
-          BUILD_SERVICES: ${{ needs.plan.outputs.build_services }}
-          PROMOTE_SERVICES: ${{ needs.plan.outputs.promote_services }}
-          SKIPPED_SERVICES: ${{ needs.plan.outputs.skipped_services }}
+          SERVICE_PLAN: ${{ needs.plan.outputs.service_plan }}
+          BUILD_RESULT: ${{ needs.build-and-push.result }}
+          PROMOTE_RESULT: ${{ needs.promote-release.result }}
         run: |
+          set -euo pipefail
+
+          NAMESPACE="${DOCKERHUB_USERNAME,,}"
+          TARGET_OS="linux"
+          TARGET_ARCH="amd64"
+
+          inspect_image_digest() {
+            local ref="$1"
+            local out err_file err_msg sanitized_err rc is_index digest img_os img_arch
+
+            err_file="$(mktemp)"
+            set +e
+            out="$(docker buildx imagetools inspect --format '{"manifest":{{json .Manifest}},"image":{{json .Image}}}' "$ref" 2>"$err_file")"
+            rc=$?
+            set -e
+
+            if [[ $rc -ne 0 ]]; then
+              err_msg="$(tr '\n\r\t' '   ' < "$err_file" | tr -s ' ' | sed 's/^ //; s/ $//')"
+              rm -f "$err_file"
+              sanitized_err="${err_msg,,}"
+              sanitized_err="${sanitized_err//docker.io\/${ref,,}/<ref>}"
+              sanitized_err="${sanitized_err//${ref,,}/<ref>}"
+
+              if [[ "$sanitized_err" == *"toomanyrequests"* || "$sanitized_err" == *"too many requests"* || "$sanitized_err" == *"rate limit"* || "$sanitized_err" == *"429"* ]]; then
+                echo "::error::Docker Hub rate limit while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"unauthorized"* || "$sanitized_err" == *"authentication required"* || "$sanitized_err" == *"incorrect username"* || "$sanitized_err" == *"insufficient_scope"* || "$sanitized_err" == *"authorization failed"* || "$sanitized_err" == *"pull access denied"* || "$sanitized_err" == *"requested access to the resource is denied"* || "$sanitized_err" == *"forbidden"* || "$sanitized_err" == *"401"* || "$sanitized_err" == *"403"* ]]; then
+                echo "::error::Docker Hub authentication/authorization error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"failed to do request"* || "$sanitized_err" == *"dial tcp"* || "$sanitized_err" == *"no such host"* || "$sanitized_err" == *"i/o timeout"* || "$sanitized_err" == *"context deadline exceeded"* || "$sanitized_err" == *"connection refused"* || "$sanitized_err" == *"connection reset"* || "$sanitized_err" == *"tls handshake"* || "$sanitized_err" == *"unexpected eof"* || "$sanitized_err" == *": eof"* || "$sanitized_err" == *"temporary failure"* || "$sanitized_err" == *"server misbehaving"* || "$sanitized_err" == *"status 50"* || "$sanitized_err" == *"500 "* || "$sanitized_err" == *"502 "* || "$sanitized_err" == *"503 "* || "$sanitized_err" == *"504 "* ]]; then
+                echo "::error::Network or Docker Hub registry error while inspecting ${ref}: ${err_msg}" >&2
+                return 2
+              fi
+              if [[ "$sanitized_err" == *"<ref>: not found"* || "$sanitized_err" == *": not found"* || "$sanitized_err" == *"manifest unknown"* || "$sanitized_err" == *"manifest_unknown"* || "$sanitized_err" == *"name unknown"* || "$sanitized_err" == *"name_unknown"* || "$sanitized_err" == *"404 not found"* ]]; then
+                return 3
+              fi
+
+              echo "::error::Unexpected error inspecting ${ref}: ${err_msg:-exit code ${rc}}" >&2
+              return 2
+            fi
+            rm -f "$err_file"
+
+            if ! jq -e . >/dev/null 2>&1 <<< "$out"; then
+              echo "::error::Failed to parse manifest inspection JSON for ${ref}." >&2
+              return 2
+            fi
+
+            is_index="$(jq -r 'if (.manifest.manifests | type == "array") then "true" else "false" end' <<< "$out")"
+            if [[ "$is_index" == "true" ]]; then
+              digest="$(jq -r --arg os "$TARGET_OS" --arg arch "$TARGET_ARCH" '
+                [.manifest.manifests[]
+                  | select(
+                      .platform.os == $os
+                      and .platform.architecture == $arch
+                      and ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    )
+                  | .digest
+                ] | first // ""
+              ' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Image ${ref} is a manifest list/index without a ${TARGET_OS}/${TARGET_ARCH} manifest." >&2
+                return 2
+              fi
+            else
+              img_os="$(jq -r 'if (.image | type == "object") then (.image.os // "") else "" end' <<< "$out")"
+              img_arch="$(jq -r 'if (.image | type == "object") then (.image.architecture // "") else "" end' <<< "$out")"
+              if [[ -n "$img_os" && -n "$img_arch" && ( "$img_os" != "$TARGET_OS" || "$img_arch" != "$TARGET_ARCH" ) ]]; then
+                echo "::error::Image ${ref} targets ${img_os}/${img_arch}, expected ${TARGET_OS}/${TARGET_ARCH}." >&2
+                return 2
+              fi
+              digest="$(jq -r '.manifest.digest // ""' <<< "$out")"
+              if [[ -z "$digest" ]]; then
+                echo "::error::Could not extract manifest digest for ${ref}." >&2
+                return 2
+              fi
+            fi
+
+            printf '%s\n' "$digest"
+            return 0
+          }
+
+          resolve_optional_digest() {
+            local ref="$1"
+            local result rc
+            set +e
+            result="$(inspect_image_digest "$ref")"
+            rc=$?
+            set -e
+            if [[ $rc -eq 0 ]]; then
+              printf '%s\n' "$result"
+              return 0
+            elif [[ $rc -eq 3 ]]; then
+              return 0
+            else
+              return "$rc"
+            fi
+          }
+
+          summary_file="$(mktemp)"
           {
             echo "## LabelWeb Docker Image Publish Summary"
             echo ""
@@ -484,7 +999,106 @@ jobs:
             echo "- **Base commit:** \`${BASE_SHA:-none (first publish or history reset)}\`"
             echo "- **Release version:** \`${RELEASE_VERSION:-none}\`"
             echo "- **Updated \`latest\`:** \`${TAG_LATEST}\`"
-            echo "- **Built services:** \`${BUILD_SERVICES}\`"
-            echo "- **Promoted services:** \`${PROMOTE_SERVICES}\`"
-            echo "- **Skipped services:** \`${SKIPPED_SERVICES}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "- **Job \`build-and-push\`:** \`${BUILD_RESULT}\`"
+            echo "- **Job \`promote-release\`:** \`${PROMOTE_RESULT}\`"
+            echo ""
+            echo "| Service | Planned Action | Result | Digest (linux/amd64) | Reason |"
+            echo "| --- | --- | --- | --- | --- |"
+          } > "$summary_file"
+
+          while IFS= read -r entry; do
+            svc="$(jq -r '.service' <<< "$entry")"
+            action="$(jq -r '.action' <<< "$entry")"
+            source_tag="$(jq -r '.source_tag // ""' <<< "$entry")"
+            had_sha="$(jq -r '.had_sha' <<< "$entry")"
+            reason="$(jq -r '.reason // ""' <<< "$entry")"
+
+            image="${NAMESPACE}/labelweb-${svc}"
+            if ! sha_digest="$(resolve_optional_digest "${image}:sha-${SHORT_SHA}")"; then
+              rm -f "$summary_file"
+              exit 1
+            fi
+            if ! latest_digest="$(resolve_optional_digest "${image}:latest")"; then
+              rm -f "$summary_file"
+              exit 1
+            fi
+            rel_digest=""
+            if [[ -n "$RELEASE_VERSION" ]]; then
+              if ! rel_digest="$(resolve_optional_digest "${image}:${RELEASE_VERSION}")"; then
+                rm -f "$summary_file"
+                exit 1
+              fi
+            fi
+
+            display_digest="${rel_digest:-${sha_digest:-${latest_digest:-none}}}"
+            result="unknown"
+
+            case "$action" in
+              skip)
+                result="skipped"
+                ;;
+              build)
+                if [[ "$BUILD_RESULT" == "success" ]]; then
+                  result="succeeded"
+                elif [[ "$BUILD_RESULT" == "failure" ]]; then
+                  all_ok="true"
+                  if [[ -z "$sha_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ -n "$RELEASE_VERSION" && "$rel_digest" != "$sha_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ "$TAG_LATEST" == "true" && "$latest_digest" != "$sha_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ "$all_ok" == "true" && "$had_sha" == "false" ]]; then
+                    result="succeeded"
+                  elif [[ "$all_ok" == "true" && "$had_sha" == "true" ]]; then
+                    result="build job failed (previous tag still present)"
+                  else
+                    result="failed"
+                  fi
+                else
+                  result="${BUILD_RESULT}"
+                fi
+                ;;
+              promote)
+                if [[ "$PROMOTE_RESULT" == "success" ]]; then
+                  result="succeeded"
+                elif [[ "$PROMOTE_RESULT" == "failure" ]]; then
+                  if ! source_digest="$(resolve_optional_digest "${image}:${source_tag}")"; then
+                    rm -f "$summary_file"
+                    exit 1
+                  fi
+                  all_ok="true"
+                  if [[ -z "$source_digest" || "$sha_digest" != "$source_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ -n "$RELEASE_VERSION" && "$rel_digest" != "$source_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ "$TAG_LATEST" == "true" && "$latest_digest" != "$source_digest" ]]; then
+                    all_ok="false"
+                  fi
+                  if [[ "$all_ok" == "true" ]]; then
+                    result="succeeded"
+                  else
+                    result="failed"
+                  fi
+                else
+                  result="${PROMOTE_RESULT}"
+                fi
+                ;;
+            esac
+
+            action_label="$action"
+            if [[ -n "$source_tag" ]]; then
+              action_label="${action} (from \`${source_tag}\`)"
+            fi
+            printf '| `%s` | %s | `%s` | `%s` | %s |\n' \
+              "$svc" "$action_label" "$result" "$display_digest" "$reason" >> "$summary_file"
+          done < <(jq -c '.[]' <<< "${SERVICE_PLAN:-[]}")
+
+          cat "$summary_file"
+          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$summary_file"
