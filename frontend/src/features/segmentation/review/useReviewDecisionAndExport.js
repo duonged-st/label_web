@@ -17,6 +17,9 @@ export function useReviewDecisionAndExport({
   currentImage,
   currentReview,
   canUseMask,
+  meetsMinRaters = true,
+  validRaterCount = 0,
+  minSegmentationRaters = 1,
   annotations,
   includedUserIds,
   imageSize,
@@ -163,6 +166,12 @@ export function useReviewDecisionAndExport({
       return;
     }
     if (!fromEdit && !canUseMask) return;
+    if (decisionStatus === 'approved' && !meetsMinRaters) {
+      const msg = `Cần tối thiểu ${minSegmentationRaters} người gán hợp lệ trước khi duyệt (hiện có ${validRaterCount}/${minSegmentationRaters}).`;
+      setError(msg);
+      toast.warning(msg);
+      return;
+    }
 
     decisionInFlight.current = true;
     setSavingReview(true);

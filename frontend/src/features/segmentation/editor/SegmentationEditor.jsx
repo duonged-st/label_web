@@ -44,6 +44,7 @@ const SegmentationEditorInner = forwardRef(function SegmentationEditorInner(
   const [opacity, setOpacity] = useState(42);
   const [brushSize, setBrushSize] = useState(24);
   const [masksVisible, setMasksVisible] = useState(true);
+  const [tool, setTool] = useState('brush');
 
   const {
     display,
@@ -62,11 +63,13 @@ const SegmentationEditorInner = forwardRef(function SegmentationEditorInner(
   const previewAnchor = useRef(null);
   const samActiveRef = useRef(false);
   const cancelSamRef = useRef(() => {});
+  const cancelPrecomputeRef = useRef(() => {});
   const invalidateImageRef = useRef(() => {});
   const clearHistoryRef = useRef(() => {});
 
   const handleProjectWillChange = useCallback(() => {
     cancelSamRef.current();
+    cancelPrecomputeRef.current();
     invalidateImageRef.current();
     clearHistoryRef.current();
     setPendingDraft(null);
@@ -262,10 +265,26 @@ const SegmentationEditorInner = forwardRef(function SegmentationEditorInner(
 
   const activateBrush = useCallback(() => {
     canvas.current?.activateBrush();
+    setTool('brush');
   }, []);
 
-  const { sam, cancelSam, dismissSam, startSam, applySam } = useSegmentationSam({
+  const docAnnotationState = document ? resolveAnnotationState(document) : ANNOTATION_STATES.UNANNOTATED;
+  const isNegativeConfirmed = docAnnotationState === ANNOTATION_STATES.NEGATIVE;
+
+  const {
+    sam,
+    samPrecomputeStatus,
+    cancelSam,
+    cancelPrecompute,
+    dismissSam,
+    startSam,
+    applySam
+  } = useSegmentationSam({
     active,
+    tool,
+    imageId: document?.imageId || null,
+    projectId: selectedProjectId,
+    precomputeDisabled: Boolean(loading || listLoading || pendingDraft || isNegativeConfirmed),
     documentRef,
     busy,
     activeClassId,
@@ -285,16 +304,15 @@ const SegmentationEditorInner = forwardRef(function SegmentationEditorInner(
     invalidateImageRef.current = invalidateLoadedImage;
     samActiveRef.current = Boolean(sam);
     cancelSamRef.current = cancelSam;
+    cancelPrecomputeRef.current = cancelPrecompute;
     busyRef.current = busy;
-  }, [document, clearHistoryState, invalidateLoadedImage, sam, cancelSam, busy]);
+  }, [document, clearHistoryState, invalidateLoadedImage, sam, cancelSam, cancelPrecompute, busy]);
 
   useImperativeHandle(ref, () => ({ prepareLeave }));
 
   const editingLocked = busy || Boolean(sam);
   const regions = document?.regions || [];
   const { lockedIds, toggleLock, guardHistory } = useRegionLocks('personal', selectedImageId, regions);
-  const docAnnotationState = document ? resolveAnnotationState(document) : ANNOTATION_STATES.UNANNOTATED;
-  const isNegativeConfirmed = docAnnotationState === ANNOTATION_STATES.NEGATIVE;
   const activeClasses = classes.filter((item) => item.active);
   const brushLimit = document ? Math.min(1000, Math.max(document.width, document.height) * 2) : 100;
   const selected = regions.find((region) => region.id === selectedId);
@@ -459,6 +477,9 @@ const SegmentationEditorInner = forwardRef(function SegmentationEditorInner(
               disabled={busy || Boolean(pendingDraft) || isNegativeConfirmed}
               active={active}
               sam={sam}
+              tool={tool}
+              onToolChange={setTool}
+              samPrecomputeStatus={samPrecomputeStatus}
               onSamBox={startSam}
               onCancelSam={dismissSam}
             />

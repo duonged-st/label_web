@@ -4,7 +4,7 @@ const FinalMask = require('../../models/FinalMask');
 const User = require('../../models/User');
 const { FINAL_MASK_BUCKET } = require('../../config/minio');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
-const { reviewFor } = require('../../utils/segmentationReview');
+const { reviewFor, summarizeAnnotationRaterCounts, assertMinSegmentationRatersForApproval } = require('../../utils/segmentationReview');
 const { allowedPartIds } = require('../../utils/jobWorkflow');
 const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../../utils/segmentationState');
 const { resolveSegmentationSummaries, resolveLegacyAnnotationDoc } = require('../../utils/legacySegmentationCache');
@@ -37,6 +37,7 @@ const {
   FINAL_MASK_SOURCE_TYPES,
   serializeFinalMaskSummary
 } = require('./finalMask');
+const { normalizeMinSegmentationRaters } = require('../project/projectValidation');
 
 async function getProjectReviewQueue(user, projectId) {
   requireReviewer(user);
@@ -71,29 +72,45 @@ async function getProjectReviewQueue(user, projectId) {
     for (const item of summaries) {
       const key = String(item.imageId);
       if (!byImage.has(key)) {
-        byImage.set(key, { completed: [], incompleteCount: 0, negativeCount: 0, lastUpdatedAt: null });
+        byImage.set(key, {
+          completed: [],
+          incomplete: [],
+          completedUserIds: new Set(),
+          negativeCount: 0,
+          lastUpdatedAt: null
+        });
       }
       const entry = byImage.get(key);
       if (item.updatedAt && (!entry.lastUpdatedAt || new Date(item.updatedAt) > new Date(entry.lastUpdatedAt))) {
         entry.lastUpdatedAt = item.updatedAt;
       }
+      const userIdKey = String(item.userId);
       const state = resolveAnnotationState(item);
       if (state === ANNOTATION_STATES.ANNOTATED || state === ANNOTATION_STATES.NEGATIVE) {
         entry.completed.push({ _id: item._id, userId: item.userId, revision: item.revision, annotationState: state });
-        if (state === ANNOTATION_STATES.NEGATIVE) entry.negativeCount += 1;
-        userIdSet.add(String(item.userId));
+        if (!entry.completedUserIds.has(userIdKey)) {
+          entry.completedUserIds.add(userIdKey);
+          if (state === ANNOTATION_STATES.NEGATIVE) entry.negativeCount += 1;
+        }
+        userIdSet.add(userIdKey);
       } else {
-        entry.incompleteCount += 1;
+        entry.incomplete.push({ userId: item.userId });
       }
     }
 
+    const minSegmentationRaters = normalizeMinSegmentationRaters(project.minSegmentationRaters);
     const users = await User.find({ _id: { $in: Array.from(userIdSet) } }).select('_id username').lean();
     return {
+      minSegmentationRaters,
       classes,
       users: users.map((u) => ({ userId: u._id, username: u.username })),
       images: images.map(({ segmentationReview, ...image }) => {
         const group = byImage.get(String(image._id));
         const annotations = group?.completed || [];
+        const { raterIds, validRaterCount, incompleteRaterCount } = summarizeAnnotationRaterCounts(
+          annotations,
+          group?.incomplete || []
+        );
         const { status, snapshot } = reviewFor(segmentationReview, annotations);
         const fmList = fmByImage.get(String(image._id)) || [];
         const activeFm = fmList.find((fm) =>
@@ -108,9 +125,10 @@ async function getProjectReviewQueue(user, projectId) {
           path: `/api/images/${image._id}/file`,
           reviewStatus: status,
           snapshot,
-          raterIds: annotations.map((item) => item.userId),
+          raterIds,
+          validRaterCount,
           negativeRaterCount: group?.negativeCount || 0,
-          incompleteRaterCount: group?.incompleteCount || 0,
+          incompleteRaterCount,
           hasCurrentFinalMask: Boolean(activeFm),
           finalMaskVersion: activeFm?.version || null,
           hasDraftFinalMask: Boolean(draftFm),
@@ -187,6 +205,9 @@ async function getImageReviewDetail(user, imageId, options = {}) {
 
     const draftFinalMask = normalizedFmDocs.find((fm) => fm.status === 'draft' && fm.annotationSnapshot === review.snapshot) || null;
 
+    const minSegmentationRaters = normalizeMinSegmentationRaters(project.minSegmentationRaters);
+    const { validRaterCount, incompleteRaterCount } = summarizeAnnotationRaterCounts(completed, incompleteAnnotations);
+
     return {
       schemaVersion: 1,
       imageId: image._id,
@@ -194,6 +215,9 @@ async function getImageReviewDetail(user, imageId, options = {}) {
       path: `/api/images/${image._id}/file`,
       projectId: project._id,
       projectName: project.name,
+      minSegmentationRaters,
+      validRaterCount,
+      incompleteRaterCount,
       classes,
       review,
       finalMask: serializeFinalMaskSummary(activeFinalMask),
@@ -337,6 +361,8 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
         onActivityImage: options.onActivityImage
       });
     }
+
+    assertMinSegmentationRatersForApproval(completed, project);
 
     const isEdited = Array.isArray(regions) ||
       (useBaseRasterFromVersion !== null && useBaseRasterFromVersion !== undefined) ||
@@ -530,5 +556,6 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
 module.exports = {
   getProjectReviewQueue,
   getImageReviewDetail,
-  submitReviewDecision
+  submitReviewDecision,
+  assertMinSegmentationRatersForApproval
 };

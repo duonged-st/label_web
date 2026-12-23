@@ -4,6 +4,7 @@ from typing import List, Optional
 from flask import Flask, current_app, jsonify, request
 from PIL import ImageOps
 
+from medsam_model import SizeMismatchError
 from service.inference import ModelWrapper
 from service.model_cache import (
     MAX_SLOTS,
@@ -146,6 +147,48 @@ def register_routes(app: Flask) -> None:
             current_app.logger.exception("predict error")
             return jsonify({"message": str(exc)}), 500
 
+    def _medsam_unavailable_message() -> str:
+        if medsam_state.get("error"):
+            return medsam_state["error"]
+        if medsam_state.get("status") == "warming_up":
+            return "MedSAM đang khởi tạo (warm-up GPU). Hãy thử lại sau."
+        return "MedSAM đang nạp. Hãy thử lại sau."
+
+    @app.route("/precompute", methods=["POST"])
+    def precompute_api():
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({"message": "Dữ liệu precompute SAM không hợp lệ."}), 400
+        image_key = payload.get("image_key")
+        if not isinstance(image_key, str) or not image_key.strip():
+            return jsonify({"message": "Thiếu image_key cho precompute SAM."}), 400
+        image_key = image_key.strip()
+
+        with models_lock:
+            entry = active_models.get(MEDSAM_KEY)
+            if entry is None:
+                return jsonify({"message": _medsam_unavailable_message()}), 503
+            entry["last_used"] = now_ts()
+            model = entry["model_object"].model_obj
+
+        load_image = lambda: ImageOps.exif_transpose(fetch_image(image_key))  # noqa: E731
+        fast_path = hasattr(model, "has_cached_or_inflight") and model.has_cached_or_inflight(image_key)
+        acquired = False
+        if not fast_path:
+            if not medsam_gate.acquire(blocking=False):
+                return jsonify({"message": "MedSAM đang xử lý ảnh khác. Hãy thử lại sau."}), 429
+            acquired = True
+        try:
+            return jsonify(model.precompute(image_key=image_key, image_loader=load_image)), 200
+        except ValueError as error:
+            return jsonify({"message": str(error)}), 422
+        except Exception:
+            current_app.logger.exception("[MedSAM] Precompute thất bại.")
+            return jsonify({"message": "Không tính trước được embedding MedSAM."}), 500
+        finally:
+            if acquired:
+                medsam_gate.release()
+
     @app.route("/segment", methods=["POST"])
     def segment_api():
         payload = request.get_json(silent=True) or {}
@@ -169,24 +212,41 @@ def register_routes(app: Flask) -> None:
         with models_lock:
             entry = active_models.get(MEDSAM_KEY)
             if entry is None:
-                return jsonify({"message": medsam_state["error"] or "MedSAM đang nạp. Hãy thử lại sau."}), 503
+                return jsonify({"message": _medsam_unavailable_message()}), 503
             entry["last_used"] = now_ts()
             model = entry["model_object"].model_obj
 
-        if not medsam_gate.acquire(blocking=False):
-            return jsonify({"message": "MedSAM đang xử lý ảnh khác. Hãy thử lại sau."}), 429
+        load_image = lambda: ImageOps.exif_transpose(fetch_image(image_key))  # noqa: E731
+        fast_path = hasattr(model, "has_cached_or_inflight") and model.has_cached_or_inflight(image_key)
+        acquired = False
+        if not fast_path:
+            if not medsam_gate.acquire(blocking=False):
+                return jsonify({"message": "MedSAM đang xử lý ảnh khác. Hãy thử lại sau."}), 429
+            acquired = True
         try:
-            image = ImageOps.exif_transpose(fetch_image(image_key))
-            if image.size != (width, height):
-                return jsonify({"message": "Kích thước ảnh không khớp với ảnh đang mở."}), 409
-            return jsonify(model.predict(image, box))
+            if hasattr(model, "has_cached_or_inflight"):
+                result = model.predict(
+                    box=box,
+                    image_key=image_key,
+                    image_loader=load_image,
+                    expected_size=(width, height),
+                )
+            else:
+                image = load_image()
+                if image.size != (width, height):
+                    return jsonify({"message": "Kích thước ảnh không khớp với ảnh đang mở."}), 409
+                result = model.predict(image, box)
+            return jsonify(result)
+        except SizeMismatchError as error:
+            return jsonify({"message": str(error)}), 409
         except ValueError as error:
             return jsonify({"message": str(error)}), 422
         except Exception:
             current_app.logger.exception("[MedSAM] Inference thất bại.")
             return jsonify({"message": "Không tạo được mask MedSAM. Hãy thử lại."}), 500
         finally:
-            medsam_gate.release()
+            if acquired:
+                medsam_gate.release()
 
     @app.route("/health", methods=["GET"])
     def health_api():

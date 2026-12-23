@@ -14,7 +14,9 @@ export function useProjectManagement() {
   const [datasets, selectedProjectId, setSelectedProjectId, fetchProjects] = useSelectableList('/projects');
   const [users, selectedUserId, setSelectedUserId, fetchUsers] = useSelectableList('/users');
   const [newDatasetName, setNewDatasetName] = useState('');
+  const [newMinSegmentationRaters, setNewMinSegmentationRaters] = useState('1');
   const [isLoading, setIsLoading] = useState(false);
+  const [isSavingMinRaters, setIsSavingMinRaters] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState('');
   const [splitRatiosDraft, setSplitRatiosDraft] = useState([100]);
@@ -94,6 +96,11 @@ export function useProjectManagement() {
     }
 
     const trimmedName = newDatasetName.trim();
+    const parsedMinRaters = Number(newMinSegmentationRaters);
+    if (!/^\s*\d+\s*$/.test(String(newMinSegmentationRaters)) || !Number.isInteger(parsedMinRaters) || parsedMinRaters < 1 || parsedMinRaters > 50) {
+      toast.warning('Số người gán Segmentation tối thiểu phải là số nguyên từ 1 đến 50.');
+      return;
+    }
     setIsLoading(true);
     const toastId = toast.loading('Đang tạo dự án mới...');
     try {
@@ -103,10 +110,12 @@ export function useProjectManagement() {
           name: trimmedName,
           description: '',
           labels: [],
-          splitRatios: [100]
+          splitRatios: [100],
+          minSegmentationRaters: parsedMinRaters
         })
       });
       setNewDatasetName('');
+      setNewMinSegmentationRaters('1');
       toast.update(toastId, { type: 'success', message: `Đã tạo dự án "${trimmedName}".` });
       fetchProjects();
     } catch (error) {
@@ -257,6 +266,36 @@ export function useProjectManagement() {
     ));
   };
 
+  const handleSaveMinRaters = async (projectId, value) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+      toast.warning('Số người gán Segmentation tối thiểu phải là số nguyên từ 1 đến 50.');
+      return;
+    }
+    setIsSavingMinRaters(true);
+    const toastId = toast.loading('Đang cập nhật số người gán Segmentation tối thiểu...');
+    try {
+      await requestJson(`/projects/${projectId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ minSegmentationRaters: parsed })
+      });
+      toast.update(toastId, {
+        type: 'success',
+        message: `Đã lưu ngưỡng duyệt Segmentation: tối thiểu ${parsed} người gán.`
+      });
+      await fetchProjects();
+    } catch (error) {
+      if (error.status) {
+        toast.update(toastId, { type: 'error', message: error.message || 'Không thể cập nhật ngưỡng duyệt Segmentation.' });
+      } else {
+        console.error('Lỗi cập nhật minSegmentationRaters:', error);
+        toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến server!' });
+      }
+    } finally {
+      setIsSavingMinRaters(false);
+    }
+  };
+
   const handleSaveAccess = async () => {
     if (!selectedProject || !selectedUser) {
       toast.warning('Vui lòng chọn dự án và người dùng.');
@@ -309,7 +348,10 @@ export function useProjectManagement() {
     selectedUser,
     newDatasetName,
     setNewDatasetName,
+    newMinSegmentationRaters,
+    setNewMinSegmentationRaters,
     isLoading,
+    isSavingMinRaters,
     editingId,
     editName,
     setEditName,
@@ -338,6 +380,7 @@ export function useProjectManagement() {
     handleChangeRatio,
     handleChangeImageCountMode,
     handleSaveSplit,
+    handleSaveMinRaters,
     handleTogglePart,
     handleSaveAccess
   };

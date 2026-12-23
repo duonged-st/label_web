@@ -6,8 +6,9 @@ const FinalMask = require('../../models/FinalMask');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { validateAnnotation, areRegionsEqual } = require('../../utils/segmentationValidation');
-const { predictMedSAM, validateSamInput } = require('../../utils/medsam');
-const { enqueueMedSam } = require('./medsamQueue');
+const { predictMedSAM, precomputeMedSAM, validateSamInput } = require('../../utils/medsam');
+const { getImageObjectName } = require('../../utils/imageFile');
+const { enqueueMedSam, enqueueMedSamPrecompute } = require('./medsamQueue');
 const { reviewFor } = require('../../utils/segmentationReview');
 const {
   ANNOTATION_STATES,
@@ -53,7 +54,7 @@ async function getProjectSegmentationSummary(user, projectId) {
 
 async function predictImageSam(user, imageId, body, signal, { onActivityImage, progress } = {}) {
   const input = validateSamInput(body);
-  await accessImage(user, imageId, onActivityImage);
+  const { image: initialImage } = await accessImage(user, imageId, onActivityImage);
   // A project may be reassigned while this request is queued or running.
   const currentImage = async () => {
     const account = await User.findById(user.userId).select('role allowedProjects projectPermissions');
@@ -61,13 +62,36 @@ async function predictImageSam(user, imageId, body, signal, { onActivityImage, p
     return accessImage(account, imageId);
   };
   return enqueueMedSam({
-    userId: user.userId, signal, progress,
+    userId: user.userId,
+    imageKey: getImageObjectName(initialImage),
+    signal,
+    progress,
     execute: async () => {
       const { image } = await currentImage();
       signal.throwIfAborted();
       const result = await predictMedSAM(image, input, signal);
       signal.throwIfAborted();
       await currentImage();
+      return result;
+    }
+  });
+}
+
+async function precomputeImageSam(user, imageId, signal, { onActivityImage } = {}) {
+  const { image } = await accessImage(user, imageId, onActivityImage);
+  const imageKey = getImageObjectName(image);
+  const verifyAccess = async () => {
+    const account = await User.findById(user.userId).select('role allowedProjects projectPermissions');
+    if (!account) fail(403, 'Tài khoản không còn tồn tại.');
+    return accessImage(account, imageId);
+  };
+  return enqueueMedSamPrecompute({
+    userId: user.userId,
+    imageKey,
+    signal,
+    verifyAccess,
+    execute: async (execSignal) => {
+      const result = await precomputeMedSAM(image, execSignal);
       return result;
     }
   });
@@ -213,6 +237,7 @@ async function saveImageSegmentation(user, imageId, body, options = {}) {
 module.exports = {
   getProjectSegmentationSummary,
   predictImageSam,
+  precomputeImageSam,
   getImageSegmentation,
   saveImageSegmentation
 };

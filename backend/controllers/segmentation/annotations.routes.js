@@ -2,6 +2,7 @@ const express = require('express');
 const {
   getProjectSegmentationSummary,
   predictImageSam,
+  precomputeImageSam,
   getImageSegmentation,
   saveImageSegmentation
 } = require('../../services/segmentation/annotation');
@@ -15,6 +16,21 @@ router.get('/segmentation/projects/:projectId', async (req, res) => {
     const result = await getProjectSegmentationSummary(req.user, req.params.projectId);
     res.json(result);
   } catch (error) {
+    sendError(res, error);
+  }
+});
+
+router.post('/segmentation/images/:imageId/sam/precompute', async (req, res) => {
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  try {
+    const result = await precomputeImageSam(req.user, req.params.imageId, controller.signal, {
+      onActivityImage: trackActivity(req)
+    });
+    if (res.destroyed || res.writableEnded || controller.signal.aborted) return;
+    res.set('Cache-Control', 'no-store').json(result);
+  } catch (error) {
+    if (res.destroyed || res.writableEnded || controller.signal.aborted) return;
     sendError(res, error);
   }
 });

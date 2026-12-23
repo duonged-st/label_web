@@ -4,9 +4,22 @@ import {
   encodeMaskPng, rasterizeMask, removeErasedMasks, resolveAnnotationState,
   roiToMask, viewportToImage, zoomAt,
 } from '../src/features/segmentation/utils/segmentation.js';
-import { consensusMaskFullRes, defaultIncludedRaterIds } from '../src/features/segmentation/utils/consensus.js';
-import { analyzeAgreement, paintOverlay } from '../src/features/segmentation/utils/reviewAgreement.js';
+import { ALL_CLASSES_ID, buildLayers, consensusMaskFullRes, countVotes, defaultIncludedRaterIds, hasReviewConflict, hasVoteConflict } from '../src/features/segmentation/utils/consensus.js';
+import { analyzeAgreement, analyzeAllClassesAgreement, paintOverlay } from '../src/features/segmentation/utils/reviewAgreement.js';
+import {
+  cameraToTransform,
+  fitCamera,
+  panCameraBy,
+  pointerToImage,
+  zoomCameraAt
+} from '../src/features/segmentation/utils/finalMaskViewport.js';
+import {
+  countReviewStatuses,
+  normalizeMinRaters,
+  resolveReviewDisplayStatus
+} from '../src/features/segmentation/utils/reviewStatus.js';
 import { fetchApprovedExportFile, fetchDecodedFinalMaskPng } from '../src/features/segmentation/review/finalMaskLoader.js';
+import { precomputeSam } from '../src/features/segmentation/utils/medsamStream.js';
 
 const roi = { id: 'roi', type: 'box', classId: 513, box: { x: 1, y: 1, width: 2, height: 2 } };
 const mask = roiToMask(roi);
@@ -97,4 +110,186 @@ test('A stale approved export fails instead of silently downloading a different 
       return Response.json({ message: 'Stale version' }, { status: 409 });
     }
   }), { status: 409 });
+});
+
+test('precomputeSam posts to precompute endpoint, forwards signal, and handles responses/errors', async () => {
+  const controller = new AbortController();
+  const ok = await precomputeSam('img42', controller.signal, async (url, options) => {
+    assert.equal(url, '/api/segmentation/images/img42/sam/precompute');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.signal, controller.signal);
+    return Response.json({ ready: true, embeddingCached: true });
+  });
+  assert.deepEqual(ok, { ready: true, embeddingCached: true });
+
+  await assert.rejects(
+    precomputeSam('img42', controller.signal, async () => Response.json({ message: 'Forbidden' }, { status: 403 })),
+    { status: 403, message: 'Forbidden' }
+  );
+});
+
+test('buildLayers shows all labels, flags multi-label overlap and stripes vote ties', () => {
+  assert.equal(ALL_CLASSES_ID, 'all');
+  const cls = [
+    { id: 1, name: 'C1', color: '#ff0000', active: true },
+    { id: 2, name: 'C2', color: '#0000ff', active: true }
+  ];
+  // 4 pixels (2x2), 2 raters:
+  // p0: both class 1 (agree)
+  // p1: r1=class1, r2=class2 (tie + overlap)
+  // p2: r1=class2, r2=0 (single vote conflict)
+  // p3: both empty
+  const votes = countVotes([[1, 1, 2, 0], [1, 2, 0, 0]], [1, 2], 4);
+  const { fill, conflict, overlap, stats } = buildLayers(votes, [1, 2], cls, 4, 2, 0.7, 2);
+
+  // p0 is solid red, no overlap, no conflict
+  assert.deepEqual([...fill.slice(0, 4)], [255, 0, 0, 255]);
+  assert.equal(overlap[3], 0);
+  assert.equal(conflict[3], 0);
+
+  // p1 is tie: marked in both overlap & conflict, alpha = 128 (1/2)
+  assert.equal(overlap[4 + 3], 255);
+  assert.equal(conflict[4 + 3], 255);
+  assert.equal(fill[4 + 3], 128);
+  assert.equal(stats.overlapPixels, 1);
+
+  // p2 is class 2 with 1/2 vote (conflict, not overlap)
+  assert.deepEqual([...fill.slice(8, 12)], [0, 0, 255, 128]);
+  assert.equal(overlap[8 + 3], 0);
+  assert.equal(conflict[8 + 3], 255);
+
+  // p3 empty
+  assert.equal(fill[12 + 3], 0);
+  assert.equal(stats.conflictPixels, 2);
+});
+
+test('hasReviewConflict detects multi-label overlap even at threshold 0.5', () => {
+  const mk = (classId) => ({
+    regions: [{
+      id: 'r', type: 'polygon', classId,
+      points: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }, { x: 0, y: 4 }]
+    }]
+  });
+  assert.equal(hasReviewConflict([mk(1), mk(2)], 8, 8, 2, 0.5), true);
+  assert.equal(hasReviewConflict([mk(1), mk(1)], 8, 8, 2, 0.5), false);
+});
+
+test('analyzeAllClassesAgreement deduplicates multi-label disagreement regions', () => {
+  // Two raters paint different classes on the exact same 2-pixel block -> MUST be 1 region, NOT 2!
+  const result = analyzeAllClassesAgreement(
+    [[1, 1, 0, 0], [2, 2, 0, 0]],
+    4, 1, 40, 10
+  );
+  assert.equal(result.total, 1);
+  assert.equal(result.regions.length, 1);
+  assert.equal(result.regions[0].label, 'Khác nhãn');
+  assert.deepEqual(result.regions[0].classIds, [1, 2]);
+  assert.deepEqual(
+    [result.regions[0].x, result.regions[0].y, result.regions[0].width, result.regions[0].height],
+    [0, 0, 20, 10]
+  );
+});
+
+test('resolveReviewDisplayStatus enforces priority order, k/N progress and synchronized counts', () => {
+  const minRaters = 3;
+  const images = [
+    { _id: '1', reviewStatus: 'approved', raterIds: ['a'], validRaterCount: 1 }, // stays approved even < minRaters
+    { _id: '2', reviewStatus: 'changes_requested', raterIds: ['a', 'b'], validRaterCount: 2 },
+    { _id: '3', reviewStatus: 'pending', raterIds: ['a', 'b'], validRaterCount: 2 }, // conflict < N
+    { _id: '4', reviewStatus: 'pending', raterIds: ['a', 'b', 'c'], validRaterCount: 3 }, // pending k/N
+    { _id: '5', reviewStatus: 'pending', raterIds: ['a'], validRaterCount: 1 }, // in_progress 1/3
+    { _id: '6', reviewStatus: 'unlabeled', raterIds: [], validRaterCount: 0, incompleteRaterCount: 1 }, // draft only -> 0/3
+    { _id: '7', reviewStatus: 'unlabeled', raterIds: [], validRaterCount: 0, incompleteRaterCount: 0 } // unlabeled
+  ];
+  const conflicts = new Map([['2', true], ['3', true]]);
+
+  assert.equal(resolveReviewDisplayStatus(images[0], minRaters, true).key, 'approved');
+  assert.equal(resolveReviewDisplayStatus(images[1], minRaters, true).key, 'changes_requested');
+
+  const c = resolveReviewDisplayStatus(images[2], minRaters, true);
+  assert.equal(c.key, 'conflict');
+  assert.equal(c.label, 'Có bất đồng (2/3)');
+  assert.equal(c.canApproveCount, false);
+
+  const p = resolveReviewDisplayStatus(images[3], minRaters, false);
+  assert.equal(p.key, 'pending');
+  assert.equal(p.label, 'Chờ duyệt (3/3)');
+  assert.equal(p.canApproveCount, true);
+
+  assert.equal(resolveReviewDisplayStatus(images[4], minRaters, false).label, 'Đang gán (1/3)');
+  assert.equal(resolveReviewDisplayStatus(images[5], minRaters, false).label, 'Đang gán (0/3)');
+  assert.equal(resolveReviewDisplayStatus(images[6], minRaters, false).label, 'Chưa gán');
+
+  const counts = countReviewStatuses(images, minRaters, conflicts);
+  assert.deepEqual(counts, {
+    all: 7,
+    unlabeled: 1,
+    in_progress: 2,
+    pending: 1,
+    conflict: 1,
+    changes_requested: 1,
+    approved: 1
+  });
+});
+
+test('hasVoteConflict matches hasReviewConflict across threshold, overlap and single-rater cases', () => {
+  const mk = (classId) => ({
+    regions: [{
+      id: 'r', type: 'polygon', classId,
+      points: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }, { x: 0, y: 4 }]
+    }]
+  });
+  const empty = { annotationState: 'negative', regions: [] };
+  const threeRaters = [mk(1), mk(1), empty]; // 2/3 votes agree (ratio = 0.667)
+  const votes3 = countVotes([[1, 0], [1, 0], [0, 0]], [1], 2);
+  // threshold 0.6: 2 >= 1.8 -> NO conflict in BOTH functions
+  assert.equal(hasVoteConflict(votes3, 1, 2, 3, 0.6), false);
+  assert.equal(hasReviewConflict(threeRaters, 8, 8, 1, 0.6), false);
+  // threshold 0.7: 2 < 2.1 -> conflict in BOTH functions
+  assert.equal(hasVoteConflict(votes3, 1, 2, 3, 0.7), true);
+  assert.equal(hasReviewConflict(threeRaters, 8, 8, 1, 0.7), true);
+  // multi-label overlap at threshold 0.5 -> conflict in BOTH functions
+  const votesOverlap = countVotes([[1], [2]], [1, 2], 1);
+  assert.equal(hasVoteConflict(votesOverlap, 2, 1, 2, 0.5), true);
+  assert.equal(hasReviewConflict([mk(1), mk(2)], 8, 8, 2, 0.5), true);
+  // single rater -> never conflict
+  assert.equal(hasVoteConflict(countVotes([[1]], [1], 1), 1, 1, 1, 0.9), false);
+  assert.equal(hasReviewConflict([mk(1)], 8, 8, 1, 0.9), false);
+});
+
+test('normalizeMinRaters strictly rejects arrays, objects, booleans and malformed strings', () => {
+  assert.equal(normalizeMinRaters(3), 3);
+  assert.equal(normalizeMinRaters(' 7 '), 7);
+  for (const invalid of [[3], ['3'], [], {}, { valueOf: () => 3 }, true, false, '+3', '3.0', '1e1', 0, 51, 1.5]) {
+    assert.equal(normalizeMinRaters(invalid), 1);
+  }
+});
+
+test('Draft/ROI-only images show Đang gán (0/N) including fallback from incompleteAnnotations', () => {
+  const draft = { _id: 'd1', reviewStatus: 'unlabeled', raterIds: [], validRaterCount: 0, incompleteRaterCount: 1 };
+  assert.equal(resolveReviewDisplayStatus(draft, 3, false).label, 'Đang gán (0/3)');
+  assert.equal(resolveReviewDisplayStatus(draft, 1, false).label, 'Đang gán (0/1)');
+  const fallbackDraft = { _id: 'd2', reviewStatus: 'unlabeled', raterIds: [], incompleteAnnotations: [{ userId: 'u1' }, { userId: 'u1' }] };
+  assert.equal(resolveReviewDisplayStatus(fallbackDraft, 3, false).label, 'Đang gán (0/3)');
+  const overlapWithCompleted = { _id: 'd3', reviewStatus: 'unlabeled', raterIds: ['u1'], validRaterCount: 0, incompleteAnnotations: [{ userId: 'u1' }] };
+  assert.equal(resolveReviewDisplayStatus(overlapWithCompleted, 3, false).key, 'unlabeled');
+});
+
+test('finalMaskViewport keeps image coordinates aligned across zoom, pan and pane sizes', () => {
+  const paneSmall = { width: 320, height: 240 };
+  const paneLarge = { width: 960, height: 720 };
+  let cam = fitCamera(1000, 800, paneSmall.width, paneSmall.height);
+  const pointer = { x: 210, y: 150 };
+  const before = pointerToImage(pointer, cam, paneSmall.width, paneSmall.height);
+  cam = zoomCameraAt(cam, cam.scale * 4, pointer, paneSmall.width, paneSmall.height);
+  const after = pointerToImage(pointer, cam, paneSmall.width, paneSmall.height);
+  assert.ok(Math.hypot(after.x - before.x, after.y - before.y) < 1e-8);
+
+  // Center point stays identical when expanding from 3-up pane to 1-up pane
+  const panned = panCameraBy(cam, 40, -25);
+  const smallCenter = pointerToImage({ x: paneSmall.width / 2, y: paneSmall.height / 2 }, panned, paneSmall.width, paneSmall.height);
+  const largeCenter = pointerToImage({ x: paneLarge.width / 2, y: paneLarge.height / 2 }, panned, paneLarge.width, paneLarge.height);
+  assert.ok(Math.hypot(smallCenter.x - largeCenter.x, smallCenter.y - largeCenter.y) < 1e-8);
+  const t = cameraToTransform(panned, paneLarge.width, paneLarge.height);
+  assert.equal(t.scale, panned.scale);
 });

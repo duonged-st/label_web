@@ -100,10 +100,17 @@ export function shouldAutoSelectReviewImage({
   return currentIndex < 0;
 }
 
-export function findNextPendingImage(filteredImages, selectedImageId, currentIndex) {
+export function findNextPendingImage(filteredImages, selectedImageId, currentIndex, displayStatusById = null) {
   if (!Array.isArray(filteredImages) || filteredImages.length === 0) return undefined;
   const ordered = currentIndex >= 0
     ? [...filteredImages.slice(currentIndex + 1), ...filteredImages.slice(0, currentIndex)]
     : filteredImages;
-  return ordered.find((image) => image._id !== selectedImageId && image.reviewStatus === 'pending');
+  return ordered.find((image) => {
+    if (image._id === selectedImageId) return false;
+    if (displayStatusById) {
+      const ds = displayStatusById.get(image._id);
+      return Boolean(ds && (ds.key === 'pending' || ds.key === 'conflict') && ds.canApproveCount);
+    }
+    return image.reviewStatus === 'pending';
+  });
 }

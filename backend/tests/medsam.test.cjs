@@ -31,19 +31,34 @@ async function setup(t, predict) {
   const ai = express();
   ai.use(express.json());
   ai.post('/segment', predict);
+  if (typeof predict.precompute === 'function') {
+    ai.post('/precompute', predict.precompute);
+  } else {
+    ai.post('/precompute', (req, res) => res.json({ ready: true, embeddingCached: false }));
+  }
   process.env.AI_SERVICE_URL = await listen(t, ai);
   const app = express();
   app.use(express.json(), (req, res, next) => {
-    req.user = { userId: req.get('Actor'), role: 'admin' };
+    req.user = {
+      userId: req.get('Actor'),
+      role: req.get('Role') || 'admin',
+      allowedProjects: ['project'],
+      projectPermissions: [{ projectId: 'project', partIds: ['p2'] }]
+    };
     next();
   }, router);
-  const url = await listen(t, app) + '/segmentation/images/012345678901234567890123/sam';
+  const baseUrl = await listen(t, app);
+  const url = baseUrl + '/segmentation/images/012345678901234567890123/sam';
   const submit = (i, signal, accept = 'application/x-ndjson') => fetch(url, {
     method: 'POST', signal,
     headers: { Actor: String(i), Accept: accept, 'Content-Type': 'application/json' },
     body: JSON.stringify({ width: 32, height: 32, box: { x: i, y: 1, width: 8, height: 8 } })
   });
-  return { submit, revoked };
+  const precompute = (actor, imageId = '012345678901234567890123', signal, role = 'admin') => fetch(
+    `${baseUrl}/segmentation/images/${imageId}/sam/precompute`,
+    { method: 'POST', signal, headers: { Actor: String(actor), Role: role } }
+  );
+  return { submit, precompute, revoked, baseUrl };
 }
 
 const events = async response => (await response.text()).trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -124,4 +139,117 @@ test('Legacy JSON clients automatically retry a busy AI service', { timeout: 100
   const response = await submit(0, undefined, 'application/json');
   assert.deepEqual(await response.json(), { empty: true });
   assert.equal(calls, 2);
+});
+
+test('Priority queue runs segment ahead of waiting precompute and avoids 409 for same user', { timeout: 15000 }, async t => {
+  const firstSegment = Promise.withResolvers();
+  const order = [];
+  const handler = async (req, res) => {
+    order.push(`segment:${req.body.box.x}`);
+    if (req.body.box.x === 0) await firstSegment.promise;
+    res.json({ box: req.body.box, runs: [0, 2] });
+  };
+  handler.precompute = (req, res) => {
+    order.push(`precompute:${req.body.image_key}`);
+    res.json({ ready: true, embeddingCached: false });
+  };
+  const { submit, precompute } = await setup(t, handler);
+
+  const head = await submit(0);
+  const preReq = precompute(1);
+  // Same user 1 sends an actual box while their precompute is waiting -> must jump ahead and not get 409.
+  const segBySameUser = await submit(1);
+  assert.equal(segBySameUser.status, 200);
+  firstSegment.resolve();
+
+  assert.equal((await events(head)).at(-1).state, 'done');
+  assert.equal((await events(segBySameUser)).at(-1).state, 'done');
+  const preRes = await preReq;
+  assert.equal(preRes.status, 200);
+  // Because user 1's segment completed for the same image, waiting precompute resolves without redundant AI call.
+  assert.equal((await preRes.json()).reusedInFlight, true);
+  assert.deepEqual(order, ['segment:0', 'segment:1']);
+});
+
+test('Coalesced precompute handles partial cancel, full cancel before execution, and revoked access', { timeout: 15000 }, async t => {
+  const blockHead = Promise.withResolvers();
+  const precomputeCalls = [];
+  const handler = async (req, res) => {
+    await blockHead.promise;
+    res.json({ runs: [] });
+  };
+  handler.precompute = (req, res) => {
+    precomputeCalls.push(req.body.image_key);
+    res.json({ ready: true, embeddingCached: false });
+  };
+  const { submit, precompute, revoked, baseUrl } = await setup(t, handler);
+
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', storageKey: `${id}.png` })
+  }));
+
+  const head = await submit(9);
+  assert.equal(head.status, 200);
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const c3 = new AbortController();
+  const c4 = new AbortController();
+
+  // Two users precompute the same image (different from head) -> coalesced. User 1 aborts; user 2 stays.
+  const p1 = precompute(10, 'dddddddddddddddddddddddd', c1.signal);
+  const p2 = precompute(11, 'dddddddddddddddddddddddd', c2.signal);
+  // User 12 requests different image, then gets revoked while waiting.
+  const pRevoked = precompute(12, 'aaaaaaaaaaaaaaaaaaaaaaaa', c3.signal);
+  revoked.add('12');
+
+  // User 13 requests another image and aborts before queue drains -> AI service never called for it.
+  const pCancelled = precompute(13, 'bbbbbbbbbbbbbbbbbbbbbbbb', c4.signal);
+  await new Promise(r => setTimeout(r, 25));
+  c1.abort();
+  c4.abort();
+  await assert.rejects(p1, { name: 'AbortError' });
+  await assert.rejects(pCancelled, { name: 'AbortError' });
+
+  blockHead.resolve();
+  assert.equal((await events(head)).at(-1).state, 'done');
+  assert.equal((await p2).status, 200);
+  assert.equal((await pRevoked).status, 403);
+  assert.deepEqual(precomputeCalls, ['dddddddddddddddddddddddd.png']);
+
+  // Missing/invalid image id rejected before entering queue
+  const badIdRes = await fetch(`${baseUrl}/segmentation/images/not-an-object-id/sam/precompute`, {
+    method: 'POST', headers: { Actor: '10' }
+  });
+  assert.equal(badIdRes.status, 400);
+
+  // Project part restriction returns 403 for non-admin assigned to a different part
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', partId: 'p1', storageKey: 'restricted.png' })
+  }));
+  const deniedRes = await precompute(10, 'cccccccccccccccccccccccc', undefined, 'annotator');
+  assert.equal(deniedRes.status, 403);
+});
+
+test('Running precompute notifies waiting segment on same image as processing without 409', { timeout: 15000 }, async t => {
+  const preGate = Promise.withResolvers();
+  const preStarted = Promise.withResolvers();
+  const handler = async (req, res) => {
+    res.json({ box: req.body.box, runs: [0, 4] });
+  };
+  handler.precompute = async (req, res) => {
+    preStarted.resolve();
+    await preGate.promise;
+    res.json({ ready: true, embeddingCached: false });
+  };
+  const { submit, precompute } = await setup(t, handler);
+
+  const preReq = precompute(5);
+  await preStarted.promise;
+  const segReq = await submit(5);
+  preGate.resolve();
+
+  assert.equal((await preReq).status, 200);
+  const stream = await events(segReq);
+  assert.equal(stream[0].state, 'processing');
+  assert.equal(stream.at(-1).state, 'done');
 });

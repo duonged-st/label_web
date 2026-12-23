@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react';
 import { ZoomIn, ZoomOut, Maximize, Hand } from 'lucide-react';
 import { clamp, viewportToImage, zoomAt } from '../utils/segmentation';
-import { formatAgreement, raterStyle } from '../utils/consensus';
+import { ALL_CLASSES_ID, formatAgreement, raterStyle } from '../utils/consensus';
 
 const KonvaReviewStage = lazy(() => import('../canvas/KonvaReviewStage'));
 
@@ -23,7 +23,8 @@ const ReviewViewport = forwardRef(function ReviewViewport({
   onProbe = null,
   probeResult = null,
   onConflictClick = null,
-  classes = []
+  classes = [],
+  classStats = []
 }, ref) {
   const viewportRef = useRef(null);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
@@ -189,7 +190,12 @@ const ReviewViewport = forwardRef(function ReviewViewport({
   };
 
   const atCursor = cursor && probeResult && probeResult.x === Math.floor(cursor.x) && probeResult.y === Math.floor(cursor.y);
-  const cls = classes.find(c => c.id === activeClass);
+  const isAllClasses = mode === 'consensus' && activeClass === ALL_CLASSES_ID;
+  const cls = isAllClasses ? null : classes.find(c => c.id === activeClass);
+  const presentClassIds = new Set(classStats.filter((item) => item.any > 0).map((item) => item.classId));
+  const legendClasses = presentClassIds.size > 0
+    ? classes.filter((c) => presentClassIds.has(c.id))
+    : classes.filter((c) => c.active !== false);
   const count = visibleUserIds.length;
   const levels = count > 5 ? [1, Math.ceil(count / 2), count] : Array.from({ length: count }, (_, i) => i + 1);
   const raterIndexMap = new Map();
@@ -197,15 +203,15 @@ const ReviewViewport = forwardRef(function ReviewViewport({
 
   return (
     <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-gray-900 overflow-hidden select-none">
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border-b border-gray-200 px-3 py-2.5 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 px-3 py-2.5 text-sm">
         {tabs}
-        <div className="flex items-center gap-1 text-gray-800">
+        <div className="flex items-center gap-1 text-gray-800 dark:text-gray-200">
           <button onClick={() => setTool(tool === 'pan' ? 'select' : 'pan')} aria-pressed={tool === 'pan'}
-            className="p-2 rounded hover:bg-gray-100 aria-pressed:bg-blue-50 aria-pressed:text-blue-600" title="Kéo ảnh (Alt)"><Hand size={17} /></button>
-          <button onClick={() => zoom(0.8)} className="p-1.5 hover:bg-gray-100 rounded" title="Thu nhỏ"><ZoomOut size={19} /></button>
+            className="p-2 rounded hover:bg-gray-100 dark:hover:bg-gray-800 aria-pressed:bg-blue-50 dark:aria-pressed:bg-blue-950 aria-pressed:text-blue-600 dark:aria-pressed:text-blue-400" title="Kéo ảnh (Alt)"><Hand size={17} /></button>
+          <button onClick={() => zoom(0.8)} className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 rounded" title="Thu nhỏ"><ZoomOut size={19} /></button>
           <span className="min-w-12 text-center tabular-nums">{Math.round(view.scale * 100)}%</span>
-          <button onClick={() => zoom(1.25)} className="p-1.5 hover:bg-gray-100 rounded" title="Phóng to"><ZoomIn size={19} /></button>
-          <button onClick={fit} className="px-3 ml-1 hover:text-blue-600 border-l" title="Vừa khung hình (F)"><Maximize size={18} /></button>
+          <button onClick={() => zoom(1.25)} className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 rounded" title="Phóng to"><ZoomIn size={19} /></button>
+          <button onClick={fit} className="px-3 ml-1 hover:text-blue-600 dark:hover:text-blue-400 border-l border-gray-200 dark:border-gray-700" title="Vừa khung hình (F)"><Maximize size={18} /></button>
         </div>
       </div>
 
@@ -249,12 +255,43 @@ const ReviewViewport = forwardRef(function ReviewViewport({
         </Suspense>
 
         {mode === 'consensus' && atCursor && tooltipPos && probeResult.counts.length > 0 && (
-          <div className="absolute pointer-events-none bg-gray-950/85 text-white rounded-md px-3 py-2 text-xs shadow-md border border-white/30 w-40" style={{ left: tooltipPos.x, top: tooltipPos.y }}>
-            <div className="flex items-center gap-1.5 font-semibold mb-1">
-              <span className="w-3 h-3 shrink-0 rounded" style={{ backgroundColor: cls?.color }} />
-              <span className="truncate">{cls?.name}</span>
-            </div>
-            {probeResult.counts[0].count}/{probeResult.R} người · {(100 * probeResult.counts[0].ratio).toLocaleString('vi-VN', {maximumFractionDigits: 1})}%
+          <div className="absolute z-20 pointer-events-none bg-gray-950/90 text-white rounded-md px-3 py-2 text-xs shadow-md border border-white/30 min-w-44 max-w-64" style={{ left: tooltipPos.x, top: tooltipPos.y }}>
+            {isAllClasses ? (
+              <div className="space-y-1.5">
+                {probeResult.isTie && (
+                  <div className="inline-block rounded bg-amber-500/90 text-gray-950 font-semibold px-1.5 py-0.5 text-[10px]">
+                    Bằng phiếu · xung đột nhãn
+                  </div>
+                )}
+                {!probeResult.isTie && probeResult.isOverlap && (
+                  <div className="inline-block rounded bg-sky-400/90 text-gray-950 font-semibold px-1.5 py-0.5 text-[10px]">
+                    Trùng nhiều nhãn
+                  </div>
+                )}
+                {probeResult.counts.map((item) => {
+                  const itemCls = classes.find((c) => c.id === item.classId);
+                  return (
+                    <div key={item.classId} className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <span className="w-3 h-3 shrink-0 rounded" style={{ backgroundColor: itemCls?.color || '#9ca3af' }} />
+                        <span className="truncate">{itemCls?.name || `Lớp ${item.classId}`}</span>
+                      </div>
+                      <div className="pl-4.5 text-[11px] text-gray-200 tabular-nums">
+                        {item.count}/{probeResult.R} người · {(100 * item.ratio).toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5 font-semibold mb-1">
+                  <span className="w-3 h-3 shrink-0 rounded" style={{ backgroundColor: cls?.color }} />
+                  <span className="truncate">{cls?.name}</span>
+                </div>
+                {probeResult.counts[0].count}/{probeResult.R} người · {(100 * probeResult.counts[0].ratio).toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%
+              </>
+            )}
           </div>
         )}
 
@@ -287,19 +324,44 @@ const ReviewViewport = forwardRef(function ReviewViewport({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#23252b] px-5 py-3.5 text-sm text-white">
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#23252b] px-5 py-3 text-xs sm:text-sm text-white">
         {mode === 'consensus' ? (
-          <div className="flex flex-wrap items-center gap-4">
-            <strong>Đồng thuận</strong>
-            {!count && <span className="text-gray-300">Không có mask đang hiện</span>}
-            {levels.map(n => (
-              <span key={n} className="flex gap-1.5 items-center">
-                <span className="rounded bg-gray-200 overflow-hidden">
-                  <span className="block w-5 h-5" style={{ backgroundColor: cls?.color, opacity: n / count }} />
-                </span>{n}/{count}
-              </span>
-            ))}
-          </div>
+          isAllClasses ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <strong>Tất cả nhãn</strong>
+              {!count && <span className="text-gray-300">Không có mask đang hiện</span>}
+              {count > 0 && legendClasses.map((c) => (
+                <span key={c.id} className="flex gap-1.5 items-center text-xs">
+                  <span className="w-3.5 h-3.5 rounded-sm border border-white/30 shrink-0" style={{ backgroundColor: c.color }} />
+                  <span>{c.name}</span>
+                </span>
+              ))}
+              {count > 1 && (
+                <span className="flex gap-1.5 items-center text-xs text-amber-200" title="Vùng có nhiều nhãn chồng nhau hoặc bằng phiếu được đánh dấu bằng gạch chéo trắng/đen">
+                  <span
+                    className="w-4 h-4 rounded-sm border border-white/40 shrink-0"
+                    style={{
+                      backgroundImage: 'repeating-linear-gradient(45deg, rgba(0,0,0,0.75) 0 2px, transparent 2px 5px), repeating-linear-gradient(-45deg, #ffffff 0 1.5px, transparent 1.5px 5px)'
+                    }}
+                  />
+                  Trùng / bằng phiếu
+                </span>
+              )}
+              <span className="text-[11px] text-gray-300">Độ đậm = tỷ lệ đồng thuận</span>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-4">
+              <strong>Đồng thuận</strong>
+              {!count && <span className="text-gray-300">Không có mask đang hiện</span>}
+              {levels.map(n => (
+                <span key={n} className="flex gap-1.5 items-center">
+                  <span className="rounded bg-gray-200 overflow-hidden">
+                    <span className="block w-5 h-5" style={{ backgroundColor: cls?.color, opacity: n / count }} />
+                  </span>{n}/{count}
+                </span>
+              ))}
+            </div>
+          )
         ) : <span>Viền màu theo người gán · Nét đứt trắng là đường viền đa số</span>}
         {mode === 'consensus' && (
           <label className="flex items-center gap-3">

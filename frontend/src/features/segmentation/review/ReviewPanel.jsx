@@ -1,5 +1,5 @@
 import { Download, Eye, EyeOff, LocateFixed, Sliders, Filter, FileText, Loader2, AlertTriangle, ShieldCheck } from 'lucide-react';
-import { formatAgreement, isEmptyMaskAnnotation, isExplicitNegativeAnnotation, raterStyle } from '../utils/consensus';
+import { ALL_CLASSES_ID, formatAgreement, isEmptyMaskAnnotation, isExplicitNegativeAnnotation, raterStyle } from '../utils/consensus';
 
 const percent = value => Number.isFinite(value) ? (value * 100).toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + '%' : '—';
 
@@ -69,32 +69,51 @@ export default function ReviewPanel({
     return `Gạch vàng khi một nhãn nhận từ 1 đến ${k - 1} phiếu. PNG chỉ giữ nhãn có trên ${R / 2} phiếu.`;
   };
 
-  const active = classes.find(cls => cls.id === activeClassId);
+  const isAllClasses = mode === 'consensus' && activeClassId === ALL_CLASSES_ID;
+  const active = isAllClasses ? null : classes.find(cls => cls.id === activeClassId);
   const visible = visibleUserIds.length;
   const marked = new Set(classStats.filter(item => item.any).map(item => item.classId));
   return (
-    <aside className="w-72 xl:w-80 2xl:w-[330px] h-full bg-white border-l border-gray-200 text-sm overflow-y-auto">
+    <aside className="w-72 xl:w-80 2xl:w-[330px] h-full bg-white dark:bg-gray-900 border-l border-gray-200 dark:border-gray-700 text-sm text-gray-900 dark:text-gray-100 overflow-y-auto">
       {mode !== 'preview' && (
         <div className="px-4 pt-4 pb-3">
           <label htmlFor="review-label" className="block font-bold text-base mb-2">Nhãn đang xem</label>
           <div className="relative">
-            <span style={{ backgroundColor: active?.color }} className="absolute left-3 top-1/2 -translate-y-1/2 rounded-full w-3.5 h-3.5 pointer-events-none" />
-            <select id="review-label" value={activeClassId ?? ''} onChange={e => setActiveClassId(Number(e.target.value))}
-              className="pl-9 pr-2 py-2 w-full font-medium bg-white rounded-md border border-gray-300">
+            {isAllClasses ? (
+              <span
+                className="absolute left-3 top-1/2 -translate-y-1/2 rounded-full w-3.5 h-3.5 pointer-events-none"
+                style={{ background: 'conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444)' }}
+              />
+            ) : (
+              <span style={{ backgroundColor: active?.color }} className="absolute left-3 top-1/2 -translate-y-1/2 rounded-full w-3.5 h-3.5 pointer-events-none" />
+            )}
+            <select
+              id="review-label"
+              value={isAllClasses ? ALL_CLASSES_ID : (activeClassId ?? '')}
+              onChange={(e) => setActiveClassId(e.target.value === ALL_CLASSES_ID ? ALL_CLASSES_ID : Number(e.target.value))}
+              className="pl-9 pr-2 py-2 w-full font-medium bg-white dark:bg-gray-800 rounded-md border border-gray-300 dark:border-gray-600 text-gray-900 dark:text-gray-100"
+            >
+              {mode === 'consensus' && (
+                <option value={ALL_CLASSES_ID}>Tất cả nhãn</option>
+              )}
               {classes.map(cls => <option key={cls.id} value={cls.id}>{cls.name}{marked.size > 1 && marked.has(cls.id) ? ' •' : ''}</option>)}
             </select>
           </div>
-          {marked.size > 1 && (
-            <p className="mt-2 text-xs text-gray-600">Đang xem một nhãn. Khi duyệt, Final Mask sẽ gộp tất cả nhãn theo các phiếu đã chọn.</p>
+          {isAllClasses ? (
+            <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">
+              Hiển thị đồng thời tất cả mask theo màu nhãn. Vùng trùng hoặc bằng phiếu được gạch chéo trắng/đen. Chọn từng nhãn để xem phân tích Dice/IoU chi tiết.
+            </p>
+          ) : marked.size > 1 && (
+            <p className="mt-2 text-xs text-gray-600 dark:text-gray-400">Đang xem một nhãn. Khi duyệt, Final Mask sẽ gộp tất cả nhãn theo các phiếu đã chọn.</p>
           )}
         </div>
       )}
-      <section className="mx-4 border-y border-gray-200 py-3">
+      <section className="mx-4 border-y border-gray-200 dark:border-gray-700 py-3">
         <div className="flex justify-between items-center mb-1">
           <h2 className="font-bold text-base">Người gán ({R}/{totalRaters})</h2>
-          {totalRaters > 1 && <button disabled={saving} onClick={onSelectAllRaters} className="text-xs text-blue-600 hover:underline">{R === totalRaters ? 'Bỏ chọn' : 'Chọn tất cả'}</button>}
+          {totalRaters > 1 && <button disabled={saving} onClick={onSelectAllRaters} className="text-xs text-blue-600 dark:text-blue-400 hover:underline">{R === totalRaters ? 'Bỏ chọn' : 'Chọn tất cả'}</button>}
         </div>
-        <div className="divide-y divide-gray-100 max-h-52 overflow-y-auto">
+        <div className="divide-y divide-gray-100 dark:divide-gray-800 max-h-52 overflow-y-auto">
           {raters.map((rater, i) => {
             const id = rater.userId;
             const included = includedUserIds.has(id);
@@ -105,20 +124,20 @@ export default function ReviewPanel({
               <div key={id} className="flex items-center gap-2 py-1.5">
                 <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer" title={name + ' · v' + rater.revision}>
                   <input type="checkbox" aria-label={'Tính phiếu ' + name} className="accent-blue-600 w-4 h-4 shrink-0" checked={included} disabled={saving} onChange={() => onToggleRater(id)} />
-                  <span className="w-7 h-7 flex items-center justify-center rounded-full bg-gray-200 font-medium shrink-0"
+                  <span className="w-7 h-7 flex items-center justify-center rounded-full bg-gray-200 dark:bg-gray-700 font-medium shrink-0"
                     style={mode === 'isolated' ? {backgroundColor: raterStyle(i).color, color: 'white'} : undefined}>{name[0].toUpperCase()}</span>
                   <span className="truncate">{name}{isExplicitNegativeAnnotation(rater) ? ' · Âm tính' : isRaterEmpty(rater) ? ' · Rỗng' : ''}</span>
                 </label>
                 {mode !== 'preview' && (
                   <button title={toggleText} aria-label={toggleText} disabled={!included} onClick={() => onToggleVisibility(id)}
-                    className="p-1 hover:text-blue-600 disabled:opacity-30">{shown ? <Eye size={18}/> : <EyeOff size={18}/>}</button>
+                    className="p-1 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-30">{shown ? <Eye size={18}/> : <EyeOff size={18}/>}</button>
                 )}
               </div>
             );
           })}
         </div>
         {R > visible && mode !== 'preview' && (
-          <p className="text-xs text-amber-800 mt-2">Đang hiện {visible}/{R} mask. Điểm và kết quả duyệt vẫn tính đủ {R} phiếu.</p>
+          <p className="text-xs text-amber-800 dark:text-amber-300 mt-2">Đang hiện {visible}/{R} mask. Điểm và kết quả duyệt vẫn tính đủ {R} phiếu.</p>
         )}
         {!R && <p className="text-gray-500 text-xs mt-2">{totalRaters ? 'Chọn người gán để tính đồng thuận.' : 'Chưa có bản gán hoàn thành.'}</p>}
         {R === 1 && (
@@ -151,51 +170,74 @@ export default function ReviewPanel({
 
       {mode !== 'preview' && R >= 2 && (
         <>
-          <section className="mx-4 border-b border-gray-200 py-3">
+          <section className="mx-4 border-b border-gray-200 dark:border-gray-700 py-3">
             <h2 className="font-bold text-base">Độ đồng thuận</h2>
-            <p className="text-xs text-gray-500 mt-1" title="Bỏ qua các cặp cùng để trống nhãn này">
-              Trung bình theo cặp{analysis?.scaled ? ' · Ảnh thu nhỏ' : ''}
-            </p>
-            <div className="grid grid-cols-2 divide-x mt-2">
-              {['dice','iou'].map(key => <div key={key} className="pl-3">
-                <div className="text-gray-600">{key === 'iou' ? 'IoU' : 'Dice'}</div>
-                <strong className="text-xl">{percent(analysis?.[key])}</strong>
-              </div>)}
-            </div>
-            {analysis?.pairs === 0 && <p className="text-xs text-gray-500 mt-1">Không có mask cho nhãn này.</p>}
+            {isAllClasses ? (
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                Đang tổng hợp không trùng lặp trên tất cả nhãn. Chọn từng nhãn cụ thể để xem chỉ số Dice/IoU theo cặp.
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-1" title="Bỏ qua các cặp cùng để trống nhãn này">
+                  Trung bình theo cặp{analysis?.scaled ? ' · Ảnh thu nhỏ' : ''}
+                </p>
+                <div className="grid grid-cols-2 divide-x dark:divide-gray-700 mt-2">
+                  {['dice','iou'].map(key => <div key={key} className="pl-3">
+                    <div className="text-gray-600 dark:text-gray-400">{key === 'iou' ? 'IoU' : 'Dice'}</div>
+                    <strong className="text-xl">{percent(analysis?.[key])}</strong>
+                  </div>)}
+                </div>
+                {analysis?.pairs === 0 && <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Không có mask cho nhãn này.</p>}
+              </>
+            )}
           </section>
           <section className="px-4 pt-3 pb-1">
-            <h2 className="font-bold text-base mb-2">Vùng bất đồng <span className="rounded bg-amber-100 px-2 text-amber-900 text-sm ml-1">{analysis?.total ?? '…'}</span></h2>
+            <h2 className="font-bold text-base mb-2">Vùng bất đồng <span className="rounded bg-amber-100 dark:bg-amber-900/60 px-2 text-amber-900 dark:text-amber-200 text-sm ml-1">{analysis?.total ?? '…'}</span></h2>
             <div className="space-y-1.5 max-h-44 overflow-y-auto">
               {analysis?.regions.map((region, index) => (
                 <button key={index} onClick={() => onFocusRegion(region)}
-                  className="flex items-center w-full gap-3 rounded-md px-3 py-2 border border-gray-200 hover:bg-blue-50 focus:bg-blue-100 focus:border-blue-300">
-                  <span className="tabular-nums">{String(index + 1).padStart(2, '0')}</span>
-                  {region.label}
-                  <LocateFixed className="ml-auto" size={16}/>
+                  className="flex items-center w-full gap-2 rounded-md px-3 py-2 border border-gray-200 dark:border-gray-700 hover:bg-blue-50 dark:hover:bg-blue-950/60 focus:bg-blue-100 dark:focus:bg-blue-950 focus:border-blue-300 text-left">
+                  <span className="tabular-nums shrink-0">{String(index + 1).padStart(2, '0')}</span>
+                  <span className="truncate">{region.label}</span>
+                  {isAllClasses && region.classIds?.length > 0 && (
+                    <span className="flex items-center gap-0.5 shrink-0">
+                      {region.classIds.slice(0, 4).map((cid) => {
+                        const c = classes.find((item) => item.id === cid);
+                        return (
+                          <span
+                            key={cid}
+                            title={c?.name || `Lớp ${cid}`}
+                            className="w-2.5 h-2.5 rounded-full border border-white/70"
+                            style={{ backgroundColor: c?.color || '#9ca3af' }}
+                          />
+                        );
+                      })}
+                    </span>
+                  )}
+                  <LocateFixed className="ml-auto shrink-0" size={16}/>
                 </button>
               ))}
             </div>
-            {analysis?.total > analysis?.regions.length && <p className="text-xs text-gray-500 mt-1">Hiện 30 vùng lớn nhất.</p>}
+            {analysis?.total > analysis?.regions.length && <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Hiện 30 vùng lớn nhất.</p>}
           </section>
         </>
       )}
 
       {decisionPanel}
-      {mode === 'consensus' && <details className="border-b">
+      {mode === 'consensus' && <details className="border-b dark:border-gray-700">
         <summary className="cursor-pointer px-4 py-3 font-medium">Cảnh báo và thống kê theo nhãn</summary>
       {/* 2) Controls for Mode 3 */}
       {mode === 'consensus' && (
-        <div className="p-3 border-b border-gray-200 space-y-3">
-          <div className="flex items-center gap-1.5 font-semibold text-gray-800 text-xs">
-            <Sliders size={14} className="text-blue-600" />
+        <div className="p-3 border-b border-gray-200 dark:border-gray-700 space-y-3">
+          <div className="flex items-center gap-1.5 font-semibold text-gray-800 dark:text-gray-200 text-xs">
+            <Sliders size={14} className="text-blue-600 dark:text-blue-400" />
             <span>Tham số đồng thuận</span>
           </div>
 
           <div>
             <div className="flex justify-between text-xs mb-1">
-              <span className="text-gray-600">Ngưỡng cảnh báo (gạch vàng)</span>
-              <span className="font-semibold text-blue-700">{Math.round(threshold * 100)}%</span>
+              <span className="text-gray-600 dark:text-gray-400">Ngưỡng cảnh báo (gạch vàng)</span>
+              <span className="font-semibold text-blue-700 dark:text-blue-400">{Math.round(threshold * 100)}%</span>
             </div>
             <input
               type="range"
@@ -206,12 +248,12 @@ export default function ReviewPanel({
               onChange={(e) => setThreshold(parseFloat(e.target.value))}
               className="w-full accent-blue-600"
             />
-            <p className="mt-1 text-[11px] text-gray-500 leading-tight">
+            <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400 leading-tight">
               {getThresholdNote()}
             </p>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer pt-1">
+          <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-300 cursor-pointer pt-1">
             <input
               type="checkbox"
               checked={showHatching}
@@ -225,9 +267,9 @@ export default function ReviewPanel({
 
       {/* 3) Per-class stats (in Mode 3) */}
       {mode === 'consensus' && (
-        <div className="p-3 border-b border-gray-200 flex-1">
+        <div className="p-3 border-b border-gray-200 dark:border-gray-700 flex-1">
           <div className="flex items-center justify-between mb-2">
-            <span className="font-semibold text-gray-800 text-xs">Thống kê theo nhãn</span>
+            <span className="font-semibold text-gray-800 dark:text-gray-200 text-xs">Thống kê theo nhãn</span>
             <span className="text-[10px] text-gray-400">Click nhãn để soi chi tiết</span>
           </div>
 
@@ -247,7 +289,7 @@ export default function ReviewPanel({
                       setActiveClassId(item.classId);
                       setMode('isolated');
                     }}
-                    className="p-1.5 rounded border border-gray-100 hover:border-blue-300 hover:bg-blue-50/50 cursor-pointer transition-colors"
+                    className="p-1.5 rounded border border-gray-100 dark:border-gray-800 hover:border-blue-300 dark:hover:border-blue-600 hover:bg-blue-50/50 dark:hover:bg-blue-950/40 cursor-pointer transition-colors"
                   >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5 min-w-0">

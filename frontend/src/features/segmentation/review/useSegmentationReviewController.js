@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRegionLocks } from '../useRegionLocks';
+import { ALL_CLASSES_ID } from '../utils/consensus';
 import { clamp } from '../utils/segmentation';
 import { useFinalMaskEditor } from './useFinalMaskEditor';
 import { useReviewDecisionAndExport } from './useReviewDecisionAndExport';
@@ -65,11 +66,13 @@ export function useSegmentationReviewController() {
   const {
     selectedProjectId,
     setSelectedProjectId,
+    minSegmentationRaters,
     setImages,
     classes,
     setClasses,
     activeClassId,
     setActiveClassId,
+    reportImageConflict,
     filteredImages,
     currentImage,
     currentIndex,
@@ -81,7 +84,8 @@ export function useSegmentationReviewController() {
     setActiveClassId,
     setImages,
     setClasses,
-    revokeBaseOverlayUrl
+    revokeBaseOverlayUrl,
+    reportImageConflict
   });
 
   const {
@@ -126,6 +130,11 @@ export function useSegmentationReviewController() {
 
   const { startEditFinalMask, applyEditChange, handleEditUndo, handleEditRedo, handleSaveFinalMaskDraft, handleCancelEdit } = finalMaskEditor;
 
+  const validRaterCount = useMemo(
+    () => new Set(annotations.map((item) => String(item.userId))).size,
+    [annotations]
+  );
+  const meetsMinRaters = validRaterCount >= minSegmentationRaters;
   const canUseMask = Boolean(currentReview && workerReady && includedUserIds.size);
   const previewAnnotations = useMemo(
     () => annotations.filter((item) => includedUserIds.has(item.userId)),
@@ -141,6 +150,9 @@ export function useSegmentationReviewController() {
     currentImage,
     currentReview,
     canUseMask,
+    meetsMinRaters,
+    validRaterCount,
+    minSegmentationRaters,
     annotations,
     includedUserIds,
     imageSize,
@@ -191,11 +203,20 @@ export function useSegmentationReviewController() {
     triggerReload();
   }, [confirmLeaveDirtyEdit, triggerReload]);
 
+  const handleSetMode = useCallback((nextMode) => {
+    if (nextMode === 'isolated' && activeClassId === ALL_CLASSES_ID) {
+      const firstMarked = classStats.find((item) => item.any > 0)?.classId;
+      const fallback = firstMarked ?? classes[0]?.id ?? null;
+      if (fallback !== null) setActiveClassId(fallback);
+    }
+    setMode(nextMode);
+  }, [activeClassId, classStats, classes, setActiveClassId, setMode]);
+
   useReviewKeyboardShortcuts({
     currentIndex,
     filteredImages,
     safeSelectImage,
-    setMode,
+    setMode: handleSetMode,
     viewportRef,
     decisionInFlight
   });
@@ -278,7 +299,10 @@ export function useSegmentationReviewController() {
     // Store state & setters
     selectedImageId,
     mode,
-    setMode,
+    setMode: handleSetMode,
+    validRaterCount,
+    meetsMinRaters,
+    minSegmentationRaters,
     threshold,
     setThreshold,
     fillOpacity,

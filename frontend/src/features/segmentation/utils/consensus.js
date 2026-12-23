@@ -1,5 +1,7 @@
 import { isMask, previewColor, rasterizeMask } from './segmentation.js';
 
+export const ALL_CLASSES_ID = 'all';
+
 /**
  * 1) Working Scale calculation
  * Computes a downscaling factor so memory stays safely within ~192MB budget
@@ -68,41 +70,68 @@ export function countVotes(rasters, classIds, pixelCount) {
   return votes;
 }
 
+export function hasVoteConflict(votes, classCount, pixelCount, R, threshold) {
+  if (R < 2 || classCount <= 0 || pixelCount <= 0) return false;
+  const conflictLimit = threshold * R;
+  for (let i = 0; i < pixelCount; i++) {
+    let activeClasses = 0;
+    for (let k = 0; k < classCount; k++) {
+      const n = votes[k * pixelCount + i];
+      if (!n) continue;
+      if (n < conflictLimit) return true;
+      activeClasses += 1;
+      if (activeClasses > 1) return true;
+    }
+  }
+  return false;
+}
+
 export function hasReviewConflict(annotations, width, height, classCount, threshold) {
   if (annotations.length < 2) return false;
   const scale = workingScale(width, height, annotations.length, classCount);
   const w = Math.max(1, Math.round(width * scale));
   const h = Math.max(1, Math.round(height * scale));
   const classes = [...new Set(annotations.flatMap(({ regions }) => regions.filter(isMask).map(({ classId }) => classId)))];
+  if (classes.length === 0) return false;
+  const pixelCount = w * h;
   const rasters = annotations.map(({ regions }) => rasterizeMask(transformRegions(regions, scale), w, h));
-  return countVotes(rasters, classes, w * h).some((votes) => votes > 0 && votes < threshold * annotations.length);
+  const votes = countVotes(rasters, classes, pixelCount);
+  return hasVoteConflict(votes, classes.length, pixelCount, annotations.length, threshold);
 }
 
 /**
  * 4) Build display layers for Mode 3 (Consensus & Conflict)
- * - fill: RGBA where RGB is the color of the class with the most votes,
+ * - fill: RGBA where RGB is the color of the class with the most votes (or alternating
+ *         4px diagonal stripes when 2+ classes are tied for max votes),
  *         and Alpha is proportional to P_max = best / R (scaled to 0-255).
- * - conflict: Alpha = 255 if any class has 0 < P_c < threshold (conflict detected).
+ * - conflict: Alpha = 255 if any class has 0 < P_c < threshold OR multiple classes overlap/tie.
+ * - overlap: Alpha = 255 if 2+ classes have votes at the same pixel (overlap or tie).
  */
-export function buildLayers(votes, classIds, classes, pixelCount, R, threshold) {
+export function buildLayers(votes, classIds, classes, pixelCount, R, threshold, workW = 0) {
   const fill = new Uint8ClampedArray(pixelCount * 4);
   const conflict = new Uint8ClampedArray(pixelCount * 4);
+  const overlap = new Uint8ClampedArray(pixelCount * 4);
   const colors = classIds.map((id) => previewColor(classes?.find((c) => c.id === id), id));
   const conflictLimit = threshold * R;
   const K = classIds.length;
 
   const perClass = classIds.map(() => ({ any: 0, majority: 0, conflict: 0 }));
   let conflictPixels = 0;
+  let overlapPixels = 0;
 
   for (let i = 0; i < pixelCount; i++) {
     let best = 0;
     let bestK = -1;
+    let secondK = -1;
+    let tieCount = 0;
+    let activeClasses = 0;
     let isConflict = false;
 
     for (let k = 0; k < K; k++) {
       const n = votes[k * pixelCount + i];
       if (!n) continue;
 
+      activeClasses += 1;
       perClass[k].any += 1;
       if (n * 2 > R) perClass[k].majority += 1;
       if (n < conflictLimit) {
@@ -113,11 +142,26 @@ export function buildLayers(votes, classIds, classes, pixelCount, R, threshold) 
       if (n > best) {
         best = n;
         bestK = k;
+        secondK = -1;
+        tieCount = 1;
+      } else if (n === best) {
+        if (secondK < 0) secondK = k;
+        tieCount += 1;
       }
     }
 
+    const isMultiLabel = activeClasses > 1;
+    const isTie = best > 0 && tieCount > 1;
+
     if (bestK >= 0 && R > 0) {
-      const [r, g, b] = colors[bestK];
+      let chosenK = bestK;
+      if (isTie && secondK >= 0) {
+        const stripe = workW > 0
+          ? (((i % workW) + Math.floor(i / workW)) >> 2) & 1
+          : i & 1;
+        chosenK = stripe ? secondK : bestK;
+      }
+      const [r, g, b] = colors[chosenK];
       const alpha = Math.round((255 * best) / R);
       const offset = i * 4;
       fill[offset] = r;
@@ -126,7 +170,12 @@ export function buildLayers(votes, classIds, classes, pixelCount, R, threshold) 
       fill[offset + 3] = alpha;
     }
 
-    if (isConflict) {
+    if (isMultiLabel || isTie) {
+      overlap[i * 4 + 3] = 255;
+      overlapPixels += 1;
+    }
+
+    if (isConflict || isMultiLabel || isTie) {
       conflict[i * 4 + 3] = 255;
       conflictPixels += 1;
     }
@@ -135,8 +184,10 @@ export function buildLayers(votes, classIds, classes, pixelCount, R, threshold) 
   return {
     fill,
     conflict,
+    overlap,
     stats: {
       conflictPixels,
+      overlapPixels,
       workPixels: pixelCount,
       perClass: classIds.map((id, k) => ({ classId: id, ...perClass[k] }))
     }

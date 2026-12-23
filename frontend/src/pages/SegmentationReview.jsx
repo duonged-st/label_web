@@ -79,7 +79,7 @@ function SegmentationReviewInner() {
   } = controller;
 
   return (
-    <div className="flex h-screen bg-white text-gray-900 overflow-hidden">
+    <div className="flex h-screen bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 overflow-hidden">
       <Navigation compact />
 
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
@@ -93,6 +93,7 @@ function SegmentationReviewInner() {
           projects={project.projects}
           selectedProjectId={project.selectedProjectId}
           onSelectProject={handleSelectProject}
+          minSegmentationRaters={project.minSegmentationRaters}
           savingReview={savingReview}
           jobTitle={project.jobTitle}
           currentFilename={project.currentImage?.filename}
@@ -112,7 +113,6 @@ function SegmentationReviewInner() {
             <div className="max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-30 max-lg:shadow-xl">
               <ReviewImageList
                 onCollapse={() => setListOpen(false)}
-                disagreementCount={analysis?.total}
                 search={search}
                 onSearchChange={setSearch}
                 reviewFilter={reviewFilter}
@@ -127,6 +127,9 @@ function SegmentationReviewInner() {
                 onFilterMinTwoRatersChange={setFilterMinTwoRaters}
                 loadingList={project.loadingList}
                 filteredImages={project.filteredImages}
+                displayStatusById={project.displayStatusById}
+                statusCounts={project.statusCounts}
+                onVisibleIdsChange={project.setVisibleImageIds}
                 selectedImageId={selectedImageId}
                 onSelectImage={selectFromList}
                 currentIndex={project.currentIndex}
@@ -170,6 +173,7 @@ function SegmentationReviewInner() {
             onOpacityChange={setFillOpacity}
             visibleUserIds={session.visibleUserIds}
             layers={session.layers}
+            classStats={session.classStats}
             showHatching={showHatching}
             threshold={threshold}
             isolatedData={session.isolatedData}
@@ -243,6 +247,9 @@ function SegmentationReviewInner() {
                     saving={savingReview || !session.workerReady}
                     raters={session.annotations}
                     includedCount={session.includedUserIds.size}
+                    meetsMinRaters={controller.meetsMinRaters}
+                    validRaterCount={controller.validRaterCount}
+                    minSegmentationRaters={controller.minSegmentationRaters}
                     finalMask={session.finalMask}
                     draftFinalMask={session.draftFinalMask}
                     finalMaskHistory={session.finalMaskHistory}
@@ -264,6 +271,9 @@ function SegmentationReviewInner() {
           review={currentReview}
           saving={savingReview}
           canUseMask={canUseMask}
+          meetsMinRaters={controller.meetsMinRaters}
+          validRaterCount={controller.validRaterCount}
+          minSegmentationRaters={controller.minSegmentationRaters}
           editSession={editSession}
           finalMask={session.finalMask}
           draftFinalMask={session.draftFinalMask}

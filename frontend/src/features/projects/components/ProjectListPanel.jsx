@@ -89,9 +89,12 @@ export default function ProjectListPanel({
                   <div className="text-sm text-gray-500">
                     {dataset.imageCount} ảnh • {dataset.labels ? dataset.labels.length : 0} nhãn
                   </div>
-                  <div className="mt-1 text-xs text-gray-500 flex items-center gap-2">
+                  <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 flex flex-wrap items-center gap-2">
                     <SplitSquareHorizontal className="w-3.5 h-3.5" />
                     {renderProjectPartSummary(dataset)}
+                    <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700">
+                      Duyệt Seg: ≥ {dataset.minSegmentationRaters ?? 1} người
+                    </span>
                   </div>
                 </div>
               )}

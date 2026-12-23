@@ -9,6 +9,8 @@ const {
   createHttpError,
   validateLabels,
   planLabelUpdate,
+  normalizeMinSegmentationRaters,
+  validateMinSegmentationRaters,
   normalizeCreateSplitConfig,
   parseUpdateSplitConfig,
   getEffectiveSplitConfig,
@@ -18,8 +20,11 @@ const {
 } = require('./projectValidation');
 const projectRepository = require('./projectRepository');
 
-async function createProject({ name, description, labels, splitRatios, splitPercent, aiModelId }) {
+async function createProject({ name, description, labels, splitRatios, splitPercent, aiModelId, minSegmentationRaters }) {
   const projectLabels = labels === undefined ? [] : validateLabels(labels);
+  const resolvedMinSegmentationRaters = minSegmentationRaters === undefined
+    ? 1
+    : validateMinSegmentationRaters(minSegmentationRaters);
   const existingProject = await projectRepository.findProjectByName(name);
   if (existingProject) {
     throw createHttpError(400, 'Tên bộ dữ liệu này đã tồn tại!');
@@ -43,7 +48,8 @@ async function createProject({ name, description, labels, splitRatios, splitPerc
     labels: projectLabels,
     aiModelId: aiModelId || null,
     splitPercent: finalSplitPercent,
-    splitRatios: finalSplitRatios
+    splitRatios: finalSplitRatios,
+    minSegmentationRaters: resolvedMinSegmentationRaters
   });
 }
 
@@ -73,6 +79,7 @@ async function listProjects(user) {
       const counts = countsByProject.get(String(project._id)) || {};
       return {
         ...project.toObject(),
+        minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters),
         imageCount: Object.values(counts).reduce((total, count) => total + count, 0),
         partCounts: counts
       };
@@ -85,7 +92,10 @@ async function listProjects(user) {
   return projects.filter((project) => {
     const permissionEntry = permissionMap.get(String(project._id));
     return Boolean(permissionEntry && Array.isArray(permissionEntry.partIds) && permissionEntry.partIds.length > 0);
-  });
+  }).map((project) => ({
+    ...project.toObject(),
+    minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters)
+  }));
 }
 
 const buildProjectRollbackPatch = (currentDoc, nextBody) => {
@@ -121,6 +131,10 @@ async function updateProject(projectId, body) {
   delete nextBody.labelChange;
   if (labelChange !== undefined && nextBody.labels === undefined) {
     throw createHttpError(400, 'Thiếu danh sách nhãn cho thao tác cập nhật.');
+  }
+
+  if (nextBody.minSegmentationRaters !== undefined) {
+    nextBody.minSegmentationRaters = validateMinSegmentationRaters(nextBody.minSegmentationRaters);
   }
 
   if (nextBody.aiModelId !== undefined && nextBody.aiModelId) {

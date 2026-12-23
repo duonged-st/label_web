@@ -90,6 +90,31 @@ const validateImagesPerPart = (value) => {
 const isActiveImagesPerPart = (value) =>
   value !== null && value !== undefined && value !== false && value !== 0;
 
+const parseStrictMinSegmentationRaters = (value) => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 && value <= 50 ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 50 ? parsed : null;
+  }
+  return null;
+};
+
+const normalizeMinSegmentationRaters = (value) => {
+  return parseStrictMinSegmentationRaters(value) ?? 1;
+};
+
+const validateMinSegmentationRaters = (value) => {
+  const parsed = parseStrictMinSegmentationRaters(value);
+  if (parsed === null) {
+    throw createHttpError(400, 'Số người gán Segmentation tối thiểu phải là số nguyên từ 1 đến 50.');
+  }
+  return parsed;
+};
+
 const normalizeCreateSplitConfig = (splitRatios, splitPercent) => {
   let finalSplitRatios = [100];
   let finalSplitPercent = 100;
@@ -295,6 +320,8 @@ module.exports = {
   validateLabels,
   planLabelUpdate,
   validateSplitRatios,
+  normalizeMinSegmentationRaters,
+  validateMinSegmentationRaters,
   normalizeCreateSplitConfig,
   parseUpdateSplitConfig,
   getEffectiveSplitConfig,

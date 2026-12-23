@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { requestSam } from '../utils/medsamStream';
+import { precomputeSam, requestSam } from '../utils/medsamStream';
 import { createClientId } from '../utils/segmentation';
 import { MAX_RASTER_RUNS, pixelBox } from '../utils/rasterMask';
 import { toast } from '../../../utils/toast';
 
+const IMAGE_SWITCH_DEBOUNCE_MS = 120;
+
 export function useSegmentationSam({
   active,
+  tool = 'brush',
+  imageId = null,
+  projectId = null,
+  precomputeDisabled = false,
   documentRef,
   busy,
   activeClassId,
@@ -19,12 +25,26 @@ export function useSegmentationSam({
   setStatus
 }) {
   const [sam, setSam] = useState(null);
+  const [pageVisible, setPageVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden));
+  const [precomputeState, setPrecomputeState] = useState({ imageId: null, status: 'idle' });
   const samRequest = useRef(null);
+  const precomputeRequest = useRef(null);
+  const precomputeTimer = useRef(null);
+  const lastPrecomputeImageId = useRef(null);
 
   const cancelSam = useCallback(() => {
     samRequest.current?.abort();
     samRequest.current = null;
     setSam(null);
+  }, []);
+
+  const cancelPrecompute = useCallback(() => {
+    if (precomputeTimer.current) {
+      clearTimeout(precomputeTimer.current);
+      precomputeTimer.current = null;
+    }
+    precomputeRequest.current?.abort();
+    precomputeRequest.current = null;
   }, []);
 
   const dismissSam = useCallback(() => {
@@ -35,21 +55,81 @@ export function useSegmentationSam({
   }, [sam, cancelSam, setError, setStatus]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onVisibilityChange = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
     if (!active) {
       samRequest.current?.abort();
       samRequest.current = null;
+      cancelPrecompute();
       queueMicrotask(() => setSam(null));
     }
-  }, [active]);
+  }, [active, cancelPrecompute]);
+
+  useEffect(() => {
+    cancelPrecompute();
+    if (!active || !pageVisible || tool !== 'sam' || !imageId || precomputeDisabled) {
+      if (!active || !pageVisible || tool !== 'sam' || !imageId) {
+        lastPrecomputeImageId.current = null;
+      }
+      queueMicrotask(() => setPrecomputeState({ imageId: null, status: 'idle' }));
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    precomputeRequest.current = controller;
+    const delayMs = lastPrecomputeImageId.current && lastPrecomputeImageId.current !== imageId
+      ? IMAGE_SWITCH_DEBOUNCE_MS
+      : 0;
+    lastPrecomputeImageId.current = imageId;
+
+    const run = async () => {
+      if (controller.signal.aborted) return;
+      setPrecomputeState({ imageId, status: 'preparing' });
+      try {
+        await precomputeSam(imageId, controller.signal);
+        if (controller.signal.aborted || precomputeRequest.current !== controller) return;
+        setPrecomputeState({ imageId, status: 'ready' });
+      } catch {
+        if (controller.signal.aborted || precomputeRequest.current !== controller) return;
+        setPrecomputeState({ imageId, status: 'idle' });
+      }
+    };
+
+    if (delayMs > 0) {
+      precomputeTimer.current = setTimeout(() => {
+        precomputeTimer.current = null;
+        run();
+      }, delayMs);
+    } else {
+      queueMicrotask(run);
+    }
+
+    return () => {
+      if (precomputeTimer.current) {
+        clearTimeout(precomputeTimer.current);
+        precomputeTimer.current = null;
+      }
+      controller.abort();
+      if (precomputeRequest.current === controller) {
+        precomputeRequest.current = null;
+      }
+    };
+  }, [active, pageVisible, tool, imageId, projectId, precomputeDisabled, cancelPrecompute]);
 
   useEffect(() => () => {
     samRequest.current?.abort();
     samRequest.current = null;
-  }, []);
+    cancelPrecompute();
+  }, [cancelPrecompute]);
 
   const startSam = async (drawnBox) => {
-    const document = documentRef.current;
-    if (!document || busy || samRequest.current || !activeClassId || !noDraftGesture()) return;
+    const doc = documentRef.current;
+    if (!doc || busy || samRequest.current || !activeClassId || !noDraftGesture()) return;
     const box = pixelBox(drawnBox);
     if (Math.min(box.width, box.height) < 1) {
       setError('Hãy kéo Box SAM rộng và cao ít nhất 1 pixel.');
@@ -61,12 +141,13 @@ export function useSegmentationSam({
     setSam(proposal);
     setError('');
     try {
-      const data = await requestSam(document.imageId, {
-        box, width: document.width, height: document.height
+      const data = await requestSam(doc.imageId, {
+        box, width: doc.width, height: doc.height
       }, controller.signal, ({ state, position }) => {
         if (samRequest.current === controller) setSam({ ...proposal, state, position });
       });
       if (samRequest.current !== controller) return;
+      setPrecomputeState({ imageId: doc.imageId, status: 'ready' });
       if (data.empty) {
         cancelSam();
         const emptyMsg = 'MedSAM chưa tìm được vùng. Hãy kéo Box khác và thử lại.';
@@ -110,5 +191,25 @@ export function useSegmentationSam({
     toast.success('Đã áp dụng mask MedSAM vào bản nháp.');
   };
 
-  return { sam, hasSamRequest: () => Boolean(samRequest.current), cancelSam, dismissSam, startSam, applySam };
+  const samPrecomputeStatus = (
+    active &&
+    pageVisible &&
+    tool === 'sam' &&
+    imageId &&
+    !precomputeDisabled &&
+    precomputeState.imageId === imageId
+  )
+    ? precomputeState.status
+    : 'idle';
+
+  return {
+    sam,
+    samPrecomputeStatus,
+    hasSamRequest: () => Boolean(samRequest.current),
+    cancelSam,
+    cancelPrecompute,
+    dismissSam,
+    startSam,
+    applySam
+  };
 }

@@ -1,9 +1,11 @@
-import { analyzeAgreement, paintOverlay } from '../utils/reviewAgreement.js';
+import { analyzeAgreement, analyzeAllClassesAgreement, paintOverlay } from '../utils/reviewAgreement.js';
 import { encodeMaskPng, previewColor, rasterizeMask } from '../utils/segmentation.js';
 import {
+  ALL_CLASSES_ID,
   workingScale,
   transformRegions,
   countVotes,
+  hasVoteConflict,
   buildLayers,
   raterAgreement,
   traceContours,
@@ -23,6 +25,8 @@ let cachedRasters = [];
 let cachedClassIds = [];
 let cachedClasses = [];
 let analysisCache;
+let cachedAllVotes = null;
+let allConflictCache = null;
 
 self.onmessage = async ({ data }) => {
   const { type, sessionId, requestId } = data;
@@ -31,6 +35,8 @@ self.onmessage = async ({ data }) => {
     if (type === 'load') {
       currentSessionId = sessionId;
       analysisCache = null;
+      cachedAllVotes = null;
+      allConflictCache = null;
       fullW = data.width;
       fullH = data.height;
       annotationsData = data.annotations || [];
@@ -101,36 +107,86 @@ self.onmessage = async ({ data }) => {
       const threshold = typeof data.threshold === 'number' ? data.threshold : 0.7;
 
       const votes = countVotes(activeRasters, cachedClassIds, P);
-      const { fill, conflict, stats } = buildLayers(
+      const { fill: baseFill, conflict: baseConflict, overlap: baseOverlap, stats } = buildLayers(
         votes,
         cachedClassIds,
         cachedClasses,
         P,
         R,
-        threshold
+        threshold,
+        workW
       );
 
+      // Canonical conflict predicate across ALL completed raters (matches background hasReviewConflict)
+      let imageHasConflict = false;
+      if (annotationsData.length >= 2 && cachedClassIds.length > 0) {
+        if (allConflictCache?.threshold === threshold) {
+          imageHasConflict = allConflictCache.value;
+        } else {
+          if (!cachedAllVotes) {
+            cachedAllVotes = countVotes(cachedRasters, cachedClassIds, P);
+          }
+          imageHasConflict = hasVoteConflict(cachedAllVotes, cachedClassIds.length, P, annotationsData.length, threshold);
+          allConflictCache = { threshold, value: imageHasConflict };
+        }
+      }
+
       const { classId, displayKey } = data;
+      const isAllClasses = classId === ALL_CLASSES_ID;
       const key = JSON.stringify([classId, data.selectionKey]);
       if (analysisCache?.key !== key) {
-        analysisCache = { key, result: analyzeAgreement(activeRasters, classId, workW, workH, fullW, fullH) };
+        analysisCache = {
+          key,
+          result: isAllClasses
+            ? analyzeAllClassesAgreement(activeRasters, workW, workH, fullW, fullH)
+            : analyzeAgreement(activeRasters, classId, workW, workH, fullW, fullH)
+        };
       }
       const analysis = analysisCache.result;
       const visible = new Set(data.visibleUserIds);
       const visibleMasks = includedIndices.filter(i => visible.has(annotationsData[i].userId)).map(i => cachedRasters[i]);
-      const color = previewColor(cachedClasses.find(c => c.id === classId), classId);
-      paintOverlay(fill, conflict, visibleMasks, classId, color, threshold);
+
+      let fill = baseFill;
+      let conflict = baseConflict;
+      let overlap = null;
+      if (isAllClasses) {
+        if (visibleMasks.length === activeRasters.length) {
+          overlap = baseOverlap;
+        } else {
+          const visibleVotes = countVotes(visibleMasks, cachedClassIds, P);
+          const visibleLayers = buildLayers(
+            visibleVotes,
+            cachedClassIds,
+            cachedClasses,
+            P,
+            visibleMasks.length,
+            threshold,
+            workW
+          );
+          fill = visibleLayers.fill;
+          conflict = visibleLayers.conflict;
+          overlap = visibleLayers.overlap;
+        }
+      } else {
+        const color = previewColor(cachedClasses.find(c => c.id === classId), classId);
+        paintOverlay(fill, conflict, visibleMasks, classId, color, threshold);
+      }
 
       let fillBitmap = null;
       let conflictBitmap = null;
+      let overlapBitmap = null;
 
       if (typeof createImageBitmap === 'function') {
         const fillImgData = new ImageData(fill, workW, workH);
         const conflictImgData = new ImageData(conflict, workW, workH);
-        [fillBitmap, conflictBitmap] = await Promise.all([
+        const tasks = [
           createImageBitmap(fillImgData),
           createImageBitmap(conflictImgData)
-        ]);
+        ];
+        if (overlap) tasks.push(createImageBitmap(new ImageData(overlap, workW, workH)));
+        [fillBitmap, conflictBitmap, overlapBitmap = null] = await Promise.all(tasks);
+        const transfer = [fillBitmap, conflictBitmap];
+        if (overlapBitmap) transfer.push(overlapBitmap);
         self.postMessage(
           {
             type: 'layers',
@@ -138,27 +194,33 @@ self.onmessage = async ({ data }) => {
             requestId,
             fillBitmap,
             conflictBitmap,
+            overlapBitmap,
             stats, analysis, displayKey,
+            imageHasConflict,
             selectionKey: data.selectionKey,
             threshold,
             R
           },
-          [fillBitmap, conflictBitmap]
+          transfer
         );
       } else {
+        const transfer = [fill.buffer, conflict.buffer];
+        if (overlap) transfer.push(overlap.buffer);
         self.postMessage({
           type: 'layers',
           sessionId,
           requestId,
           fillBuffer: fill.buffer,
           conflictBuffer: conflict.buffer,
+          overlapBuffer: overlap ? overlap.buffer : null,
           stats, analysis, displayKey,
+          imageHasConflict,
           selectionKey: data.selectionKey,
           threshold,
           R,
           workW,
           workH
-        }, [fill.buffer, conflict.buffer]);
+        }, transfer);
       }
       return;
     }
@@ -272,11 +334,12 @@ self.onmessage = async ({ data }) => {
       const wy = Math.min(workH - 1, Math.max(0, Math.floor(y * workH / fullH)));
       const idx = wy * workW + wx;
 
+      const isAllClasses = data.classId === ALL_CLASSES_ID;
       const counts = [];
       if (R > 0) {
         for (let k = 0; k < cachedClassIds.length; k++) {
           const cid = cachedClassIds[k];
-          if (cid !== data.classId) continue;
+          if (!isAllClasses && cid !== data.classId) continue;
           let n = 0;
           for (const rIdx of includedIndices) {
             if (cachedRasters[rIdx][idx] === cid) n++;
@@ -284,6 +347,11 @@ self.onmessage = async ({ data }) => {
           if (n > 0) counts.push({ classId: cid, count: n, ratio: n / R });
         }
       }
+      if (counts.length > 1) {
+        counts.sort((a, b) => b.count - a.count || a.classId - b.classId);
+      }
+      const isOverlap = isAllClasses && counts.length > 1;
+      const isTie = isOverlap && counts[0].count === counts[1].count;
 
       self.postMessage({
         type: 'probe',
@@ -293,7 +361,9 @@ self.onmessage = async ({ data }) => {
         y,
         R,
         displayKey: data.displayKey,
-        counts
+        counts,
+        isOverlap,
+        isTie
       });
       return;
     }

@@ -199,7 +199,49 @@ def preload_medsam() -> None:
     try:
         from medsam_model import MedSAM
 
-        wrapper = ModelWrapper("medsam", MedSAM(MEDSAM_CHECKPOINT, device=TORCH_DEVICE))
+        medsam_obj = MedSAM(MEDSAM_CHECKPOINT, device=TORCH_DEVICE)
+        dev = getattr(medsam_obj, "device", TORCH_DEVICE)
+        is_cuda = getattr(dev, "type", None) == "cuda" or str(dev).startswith("cuda")
+        warmup_meta = {
+            "warmed_up": False,
+            "warmup_skipped": True,
+            "warmup_reason": "not_cuda",
+        }
+        if hasattr(medsam_obj, "warmup"):
+            if is_cuda:
+                with models_lock:
+                    medsam_state.update(status="warming_up", error=None, device=str(dev))
+            try:
+                res = medsam_obj.warmup() or {}
+                if res.get("error"):
+                    gc.collect()
+                    _safe_cuda_empty()
+                    warmup_meta = {
+                        "warmed_up": False,
+                        "warmup_skipped": False,
+                        "warmup_error": str(res["error"]),
+                    }
+                else:
+                    warmup_meta = {
+                        "warmed_up": bool(res.get("warmedUp")),
+                        "warmup_skipped": bool(res.get("skipped", False)),
+                        "warmup_reason": res.get("reason"),
+                        "warmup_ms": res.get("elapsedMs"),
+                        "vram_allocated_mb": res.get("vramAllocatedMb"),
+                        "vram_reserved_mb": res.get("vramReservedMb"),
+                        "warmup_error": None,
+                    }
+            except Exception as warmup_exc:
+                gc.collect()
+                _safe_cuda_empty()
+                logger.warning("[MedSAM] Warm-up GPU lỗi, chuyển về ready: %s", warmup_exc)
+                warmup_meta = {
+                    "warmed_up": False,
+                    "warmup_skipped": False,
+                    "warmup_error": str(warmup_exc),
+                }
+
+        wrapper = ModelWrapper("medsam", medsam_obj)
         with models_lock:
             active_models[MEDSAM_KEY] = {
                 "model_object": wrapper,
@@ -207,8 +249,17 @@ def preload_medsam() -> None:
                 "last_used": now_ts(),
                 "pinned": True,
             }
-            medsam_state.update(status="ready", error=None, device=str(wrapper.model_obj.device))
-        logger.info("[MedSAM] Đã nạp model mặc định trên %s.", wrapper.model_obj.device)
+            medsam_state.update(
+                status="ready",
+                error=None,
+                device=str(wrapper.model_obj.device),
+                **warmup_meta,
+            )
+        logger.info(
+            "[MedSAM] Đã nạp model mặc định trên %s (warmed_up=%s).",
+            wrapper.model_obj.device,
+            warmup_meta.get("warmed_up"),
+        )
     except Exception as exc:
         logger.exception("[MedSAM] Không nạp được trọng số.")
         with models_lock:

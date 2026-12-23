@@ -52,6 +52,9 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({
   sam,
   onSamBox,
   onCancelSam,
+  tool: controlledTool = null,
+  onToolChange = null,
+  samPrecomputeStatus = 'idle',
   allowedTools = null,
   baseMaskOverlayUrl = null,
   baseEraseStrokes = [],
@@ -67,7 +70,9 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({
     interactionRef: interaction,
     onAdjustBrushSize
   });
-  const [tool, setTool] = useState('brush');
+  const [internalTool, setInternalTool] = useState('brush');
+  const tool = controlledTool ?? internalTool;
+  const setTool = onToolChange ?? setInternalTool;
   const [polygon, setPolygon] = useState([]);
   const polygonRef = useRef([]);
   const [preview, setPreview] = useState(null);
@@ -464,8 +469,27 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({
         <span className="truncate" title={filename}>{filename}</span>
         <span className="hidden sm:inline shrink-0 text-gray-300 border-l border-slate-500 pl-3">{width} × {height} px</span>
         {tool === 'sam' && <span className="truncate">Kéo Box quanh đối tượng</span>}
-      </div> : <span>{width} × {height} px · {sam ? 'Esc hủy · Enter áp dụng SAM · Space+kéo pan' : tool === 'sam' ? 'Kéo Box quanh đối tượng để tạo mask MedSAM' : tool === 'polygon' ? 'Click thêm điểm · Enter đóng · Esc hủy' : tool === 'select' ? 'Kéo vùng / điểm để sửa · Delete xóa' : tool === 'eraser' ? 'Bấm trực tiếp lên mask cần tẩy · [ ] hoặc Shift+Cuộn đổi cỡ' : 'B/P/E/S/V/H · 1-9 chọn nhãn · Space+kéo pan · Shift+Cuộn cỡ cọ · F vừa khung'}</span>}
-      <div className="flex items-center gap-2"><button aria-label="Thu nhỏ" title="Thu nhỏ" onClick={() => zoom(1 / 1.25)}><ZoomOut size={16} /></button><span className="w-12 text-center">{Math.round(view.scale * 100)}%</span><button aria-label="Phóng to" title="Phóng to" onClick={() => zoom(1.25)}><ZoomIn size={16} /></button><button aria-label="Vừa khung" title="Vừa khung" onClick={fit}><Maximize size={16} /></button></div>
+      </div> : <span className="min-w-0 truncate">{width} × {height} px · {sam ? 'Esc hủy · Enter áp dụng SAM · Space+kéo pan' : tool === 'sam' ? 'Kéo Box quanh đối tượng để tạo mask MedSAM' : tool === 'polygon' ? 'Click thêm điểm · Enter đóng · Esc hủy' : tool === 'select' ? 'Kéo vùng / điểm để sửa · Delete xóa' : tool === 'eraser' ? 'Bấm trực tiếp lên mask cần tẩy · [ ] hoặc Shift+Cuộn đổi cỡ' : 'B/P/E/S/V/H · 1-9 chọn nhãn · Space+kéo pan · Shift+Cuộn cỡ cọ · F vừa khung'}</span>}
+      <div className="flex shrink-0 items-center gap-2">
+        {tool === 'sam' && (samPrecomputeStatus === 'preparing' || samPrecomputeStatus === 'ready') && (
+          <span
+            data-testid="sam-precompute-status"
+            role="status"
+            aria-live="polite"
+            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              samPrecomputeStatus === 'preparing'
+                ? (display ? 'bg-blue-500/20 text-blue-200 border border-blue-400/30' : 'bg-blue-50 text-blue-700 border border-blue-200')
+                : (display ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-200')
+            }`}
+          >
+            {samPrecomputeStatus === 'preparing'
+              ? <Loader2 size={12} aria-hidden="true" className="motion-safe:animate-spin shrink-0" />
+              : <Check size={12} aria-hidden="true" className="shrink-0" />}
+            <span>{samPrecomputeStatus === 'preparing' ? 'Đang chuẩn bị SAM…' : 'SAM sẵn sàng'}</span>
+          </span>
+        )}
+        <button aria-label="Thu nhỏ" title="Thu nhỏ" onClick={() => zoom(1 / 1.25)}><ZoomOut size={16} /></button><span className="w-12 text-center">{Math.round(view.scale * 100)}%</span><button aria-label="Phóng to" title="Phóng to" onClick={() => zoom(1.25)}><ZoomIn size={16} /></button><button aria-label="Vừa khung" title="Vừa khung" onClick={fit}><Maximize size={16} /></button>
+      </div>
     </div>
   </main>;
 });

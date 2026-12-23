@@ -126,6 +126,54 @@ test('MedSAM updates queue position, cancels and previews only the current sugge
   expect(errors).toEqual([]);
 });
 
+test('MedSAM precompute shows non-blocking status and cancels when switching tools or tabs', async ({ page }) => {
+  const { errors } = await mockApp(page);
+  await page.route('**/api/segmentation/images/scan', route => route.fulfill({ json: {
+    projectId: 'demo', imageId: 'scan', userId: 'user', filename: 'scan.png', classes,
+    revision: 0, width: 256, height: 256, regions: [], annotationState: 'unannotated'
+  } }));
+
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.precomputeCalls = [];
+    window.precomputeSignals = [];
+    window.fetch = (url, options = {}) => {
+      if (!String(url).endsWith('/sam/precompute')) return original(url, options);
+      window.precomputeCalls.push(String(url));
+      window.precomputeSignals.push(options.signal);
+      if (window.precomputeCalls.length === 1) {
+        return Promise.resolve(Response.json({ ready: true, embeddingCached: false }));
+      }
+      return new Promise((resolve, reject) => {
+        options.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        });
+      });
+    };
+  });
+
+  await page.goto('/labeling?mode=segmentation&project=demo&image=scan');
+  const editor = page.locator('#panel-segmentation');
+  await editor.getByRole('button', { name: /SAM \(S\)/ }).click();
+  await expect(editor.getByTestId('sam-precompute-status')).toContainText('SAM sẵn sàng');
+
+  // Switch back to Brush -> badge hides; switch to SAM again -> triggers new pending precompute, then cancel on tool switch
+  await editor.getByRole('button', { name: /Brush \(B\)/ }).click();
+  await expect(editor.getByTestId('sam-precompute-status')).toBeHidden();
+
+  await editor.getByRole('button', { name: /SAM \(S\)/ }).click();
+  await expect(editor.getByTestId('sam-precompute-status')).toContainText('Đang chuẩn bị SAM…');
+  await editor.getByRole('button', { name: /Brush \(B\)/ }).click();
+  await expect(editor.getByTestId('sam-precompute-status')).toBeHidden();
+
+  const aborted = await page.evaluate(() => window.precomputeSignals.at(-1)?.aborted);
+  expect(aborted).toBe(true);
+
+  await page.getByRole('tab', { name: /Classification/i }).click();
+  await expect(page.locator('#tab-classification')).toHaveAttribute('aria-selected', 'true');
+  expect(errors).toEqual([]);
+});
+
 test('Segmentation keeps the exact brush stroke across a failed save and reload', async ({ page }) => {
   const { errors } = await mockApp(page);
   const attempts = [];
@@ -199,5 +247,229 @@ test('Empty selection blocks approval and drafts use only checked voters', async
   expect(body.raterIds).toEqual(['alice', 'bob']);
   expect(body.regions).toHaveLength(1);
   await expect(page.getByText('Nháp v1', { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('Review defaults to All labels, highlights overlap/ties, and supports Final Mask 3-up to 1-up sync', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const twoClasses = [
+    { id: 1, name: 'Gan', color: '#ef4444', active: true },
+    { id: 2, name: 'U', color: '#22c55e', active: true }
+  ];
+  const multiAnns = [
+    {
+      userId: 'alice', username: 'alice', imageId: 'scan', projectId: 'demo', classes: twoClasses,
+      revision: 1, annotationState: 'annotated', width: 256, height: 256,
+      maskPixelCount: 10000, maskClassIds: [1],
+      regions: [{ id: 'r1', classId: 1, type: 'polygon', visible: true, strokes: [], points: [{ x: 60, y: 60 }, { x: 196, y: 60 }, { x: 196, y: 196 }, { x: 60, y: 196 }] }]
+    },
+    {
+      userId: 'bob', username: 'bob', imageId: 'scan', projectId: 'demo', classes: twoClasses,
+      revision: 1, annotationState: 'annotated', width: 256, height: 256,
+      maskPixelCount: 10000, maskClassIds: [2],
+      regions: [{ id: 'r2', classId: 2, type: 'polygon', visible: true, strokes: [], points: [{ x: 60, y: 60 }, { x: 196, y: 60 }, { x: 196, y: 196 }, { x: 60, y: 196 }] }]
+    }
+  ];
+
+  await page.addInitScript(() => {
+    const token = btoa(JSON.stringify({ userId: 'user', role: 'admin', exp: Date.now() / 1000 + 3600 }));
+    localStorage.setItem('token', 'mock.' + token + '.mock');
+    localStorage.setItem('userRole', 'admin');
+    localStorage.setItem('user', JSON.stringify({ username: 'reviewer', role: 'admin' }));
+  });
+
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/file') || path.includes('/thumbnail')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#555"/></svg>'
+      });
+    }
+    if (path === '/api/projects') return route.fulfill({ json: [{ _id: 'demo', name: 'Demo', labels: ['Gan', 'U'], minSegmentationRaters: 2 }] });
+    if (path === '/api/segmentation/review/projects/demo') {
+      return route.fulfill({ json: { minSegmentationRaters: 2, classes: twoClasses, images: [{ _id: 'scan', projectId: 'demo', filename: 'scan.png', raterIds: ['alice', 'bob'], validRaterCount: 2, reviewStatus: 'pending', snapshot: 's' }] } });
+    }
+    if (path === '/api/segmentation/review/images/scan') {
+      return route.fulfill({ json: { classes: twoClasses, imageId: 'scan', minSegmentationRaters: 2, validRaterCount: 2, annotations: multiAnns, review: { status: 'pending', snapshot: 's', version: 0 } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/segmentation-review?project=demo');
+  await expect(page.locator('#review-label')).toHaveValue('all');
+  // Deduplicated disagreement count across 2 overlapping classes must be 1, NOT 2!
+  await expect(page.getByText('1 vùng bất đồng', { exact: true })).toBeVisible();
+  const canvas = page.getByTestId('review-viewport');
+  await expect(canvas.locator('canvas').nth(2)).toBeVisible();
+  await canvas.hover();
+  await expect(page.getByText('Bằng phiếu · xung đột nhãn')).toBeVisible();
+  await expect(page.getByText('Gan').first()).toBeVisible();
+  await expect(page.getByText('U').first()).toBeVisible();
+
+  // Switch to Final Mask tab: verify 3-up, sync toggle, expand to 1-up, collapse back
+  await page.getByRole('button', { name: 'Final Mask', exact: true }).click();
+  await expect(page.getByTestId('final-mask-pane-original')).toBeVisible();
+  await expect(page.getByTestId('final-mask-pane-overlay')).toBeVisible();
+  await expect(page.getByTestId('final-mask-pane-mask')).toBeVisible();
+  await page.getByRole('button', { name: 'Phóng to Ảnh có mask' }).click();
+  await expect(page.getByTestId('final-mask-pane-original')).toBeHidden();
+  await expect(page.getByTestId('final-mask-pane-overlay')).toBeVisible();
+  await page.getByRole('button', { name: '3 ảnh', exact: true }).click();
+  await expect(page.getByTestId('final-mask-pane-original')).toBeVisible();
+  await page.getByRole('button', { name: 'Đồng bộ', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Đồng bộ', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  expect(errors).toEqual([]);
+});
+
+test('Review enforces minSegmentationRaters, 6 statuses, synchronized counts, and lazy conflict checks', async ({ page }) => {
+  const errors = [];
+  const detailRequests = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const items = Array.from({ length: 40 }, (_, i) => {
+    const id = `img${i}`;
+    if (i === 0) return { _id: id, projectId: 'demo', filename: 'img_00_partial_2of3.png', raterIds: ['a', 'b'], validRaterCount: 2, reviewStatus: 'pending', snapshot: 's0' };
+    if (i === 1) return { _id: id, projectId: 'demo', filename: 'img_01_ready_3of3.png', raterIds: ['a', 'b', 'c'], validRaterCount: 3, reviewStatus: 'pending', snapshot: 's1' };
+    if (i === 2) return { _id: id, projectId: 'demo', filename: 'img_02_inprog_1of3.png', raterIds: ['a'], validRaterCount: 1, reviewStatus: 'pending', snapshot: 's2' };
+    if (i === 3) return { _id: id, projectId: 'demo', filename: 'img_03_changes.png', raterIds: ['a'], validRaterCount: 1, reviewStatus: 'changes_requested', snapshot: 's3' };
+    if (i === 4) return { _id: id, projectId: 'demo', filename: 'img_04_approved.png', raterIds: ['a'], validRaterCount: 1, reviewStatus: 'approved', snapshot: 's4', finalMaskVersion: 1 };
+    return { _id: id, projectId: 'demo', filename: `img_${String(i).padStart(2, '0')}.png`, raterIds: i > 20 ? ['a', 'b'] : [], validRaterCount: i > 20 ? 2 : 0, reviewStatus: i > 20 ? 'pending' : 'unlabeled', snapshot: `s${i}` };
+  });
+
+  await page.addInitScript(() => {
+    const token = btoa(JSON.stringify({ userId: 'user', role: 'admin', exp: Date.now() / 1000 + 3600 }));
+    localStorage.setItem('token', 'mock.' + token + '.mock');
+    localStorage.setItem('userRole', 'admin');
+    localStorage.setItem('user', JSON.stringify({ username: 'reviewer', role: 'admin' }));
+  });
+
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/file') || path.includes('/thumbnail')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#777"/></svg>'
+      });
+    }
+    if (path === '/api/projects') return route.fulfill({ json: [{ _id: 'demo', name: 'Demo', labels: ['A1'], minSegmentationRaters: 3 }] });
+    if (path === '/api/segmentation/review/projects/demo') {
+      return route.fulfill({ json: { minSegmentationRaters: 3, classes, images: items } });
+    }
+    if (path.startsWith('/api/segmentation/review/images/')) {
+      const id = path.split('/').pop();
+      detailRequests.push(id);
+      const count = items.find((item) => item._id === id)?.validRaterCount || 0;
+      const anns = Array.from({ length: count }, (_, idx) => ({
+        userId: ['a', 'b', 'c'][idx], username: ['alice', 'bob', 'carol'][idx],
+        imageId: id, projectId: 'demo', classes, revision: 1, annotationState: 'annotated',
+        width: 256, height: 256, maskPixelCount: 6400, maskClassIds: [1],
+        regions: [{ id: `r${idx}`, classId: 1, type: 'polygon', visible: true, strokes: [], points: [{ x: 40 + idx * 15, y: 40 }, { x: 120 + idx * 15, y: 40 }, { x: 120 + idx * 15, y: 120 }, { x: 40 + idx * 15, y: 120 }] }]
+      }));
+      return route.fulfill({ json: { classes, imageId: id, minSegmentationRaters: 3, validRaterCount: count, annotations: anns, review: { status: items.find((i) => i._id === id)?.reviewStatus || 'pending', snapshot: `s${id.replace('img', '')}`, version: 0 } } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/segmentation-review?project=demo&image=img0');
+  await expect(page.getByText('Có bất đồng (2/3)')).toBeVisible();
+  // Approve MUST be disabled when 2/3 even though conflict exists!
+  await expect(page.getByRole('button', { name: /Duyệt/ })).toBeDisabled();
+  // Request changes remains enabled!
+  await expect(page.getByRole('button', { name: 'Yêu cầu sửa', exact: true })).toBeEnabled();
+  // Off-viewport images (img21..img39) MUST NOT be eagerly fetched on page open!
+  await page.waitForTimeout(400);
+  expect(detailRequests.filter((id) => Number(id.replace('img', '')) > 20)).toEqual([]);
+
+  // Check synchronized filter pills exist with total = 40
+  const filterGroup = page.getByRole('group', { name: 'Lọc theo trạng thái ảnh' });
+  await expect(filterGroup.getByRole('button', { name: /Tất cả \(40\)/ })).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Đã duyệt \(1\)/ })).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Yêu cầu sửa \(1\)/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('Opening 2/3-agree image below threshold stays Chờ duyệt, reviewer keeps 1-vote freedom, and draft syncs Đang gán (0/3)', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const poly = {
+    id: 'p1', classId: 1, type: 'polygon', visible: true, strokes: [],
+    points: [{ x: 40, y: 40 }, { x: 120, y: 40 }, { x: 120, y: 120 }, { x: 40, y: 120 }]
+  };
+  const imgReady = { _id: 'ready', projectId: 'demo', filename: 'ready_2of3_agree.png', raterIds: ['a', 'b', 'c'], validRaterCount: 3, incompleteRaterCount: 0, reviewStatus: 'pending', snapshot: 'sr' };
+  const imgDraft = { _id: 'draft', projectId: 'demo', filename: 'draft_only.png', raterIds: [], validRaterCount: 0, incompleteRaterCount: 0, reviewStatus: 'unlabeled', snapshot: 'sd' };
+
+  await page.addInitScript(() => {
+    const token = btoa(JSON.stringify({ userId: 'user', role: 'admin', exp: Date.now() / 1000 + 3600 }));
+    localStorage.setItem('token', 'mock.' + token + '.mock');
+    localStorage.setItem('userRole', 'admin');
+    localStorage.setItem('user', JSON.stringify({ username: 'reviewer', role: 'admin' }));
+  });
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path.endsWith('/file') || path.includes('/thumbnail')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#666"/></svg>'
+      });
+    }
+    if (path === '/api/projects') return route.fulfill({ json: [{ _id: 'demo', name: 'Demo', labels: ['A1'], minSegmentationRaters: 3 }] });
+    if (path === '/api/segmentation/review/projects/demo') {
+      return route.fulfill({ json: { minSegmentationRaters: 3, classes, images: [imgReady, imgDraft] } });
+    }
+    if (path === '/api/segmentation/review/images/ready') {
+      if (req.method() === 'PUT') return route.fulfill({ json: { status: 'approved', snapshot: 'sr', version: 1 } });
+      return route.fulfill({
+        json: {
+          classes, imageId: 'ready', minSegmentationRaters: 3, validRaterCount: 3, incompleteRaterCount: 0,
+          annotations: [
+            { userId: 'a', username: 'alice', imageId: 'ready', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6400, maskClassIds: [1], regions: [poly] },
+            { userId: 'b', username: 'bob', imageId: 'ready', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6400, maskClassIds: [1], regions: [poly] },
+            { userId: 'c', username: 'carol', imageId: 'ready', projectId: 'demo', classes, revision: 1, annotationState: 'negative', width: 256, height: 256, maskPixelCount: 0, maskClassIds: [], regions: [] }
+          ],
+          review: { status: 'pending', snapshot: 'sr', version: 0 }
+        }
+      });
+    }
+    if (path === '/api/segmentation/review/images/draft') {
+      return route.fulfill({
+        json: {
+          classes, imageId: 'draft', minSegmentationRaters: 3, validRaterCount: 0, incompleteRaterCount: 1,
+          annotations: [],
+          incompleteAnnotations: [{ userId: 'a', username: 'alice', revision: 1, annotationState: 'unannotated', regionCount: 1, roiCount: 1 }],
+          review: { status: 'unlabeled', snapshot: 'sd', version: 0 }
+        }
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/segmentation-review?project=demo&image=ready');
+  const filterGroup = page.getByRole('group', { name: 'Lọc theo trạng thái ảnh' });
+  const list = page.getByTestId('review-image-list');
+
+  // Lower warning threshold to 60%: 2/3 (66.7%) >= 60% -> MUST remain Chờ duyệt (3/3), NOT flip to Có bất đồng!
+  await page.getByText('Cảnh báo và thống kê theo nhãn').click();
+  await page.locator('input[type="range"][min="0.5"][max="1.0"]').fill('0.6');
+  await page.waitForTimeout(300);
+  await expect(list.getByText('Chờ duyệt (3/3)')).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Chờ duyệt \(1\)/ })).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Có bất đồng \(0\)/ })).toBeVisible();
+
+  // Reviewer unchecks 2 raters (keeps only 1 vote selected) -> STILL allowed to approve because image has 3/3 valid raters!
+  await page.getByLabel('Tính phiếu bob').uncheck();
+  await page.getByLabel('Tính phiếu carol').uncheck();
+  await expect(page.getByRole('button', { name: /Duyệt/ })).toBeEnabled();
+  const saveReq = page.waitForRequest((req) => req.method() === 'PUT' && req.url().endsWith('/review/images/ready'));
+  await page.getByRole('button', { name: /Duyệt/ }).click();
+  expect((await saveReq).postDataJSON().raterIds).toEqual(['a']);
+
+  // Opening draft/ROI-only image syncs incompleteRaterCount -> Đang gán (0/3), updating filter counts!
+  await list.getByText('draft_only.png').click();
+  await expect(list.getByText('Đang gán (0/3)')).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Đang gán \(1\)/ })).toBeVisible();
+  await expect(filterGroup.getByRole('button', { name: /Chưa gán \(0\)/ })).toBeVisible();
   expect(errors).toEqual([]);
 });

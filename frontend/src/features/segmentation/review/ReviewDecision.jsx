@@ -6,6 +6,9 @@ export default function ReviewDecision({
   saving,
   raters = [],
   includedCount = 0,
+  meetsMinRaters = true,
+  validRaterCount = 0,
+  minSegmentationRaters = 1,
   finalMask = null,
   draftFinalMask = null,
   finalMaskHistory = [],
@@ -24,7 +27,13 @@ export default function ReviewDecision({
   const isLegacyApprovalWithoutFinalMask = status === 'approved' && !finalMask;
 
   return (
-    <section className="space-y-2 border-b border-gray-200 px-4 py-3" aria-label="Quyết định duyệt">
+    <section className="space-y-2 border-b border-gray-200 dark:border-gray-700 px-4 py-3" aria-label="Quyết định duyệt">
+      {!meetsMinRaters && status !== 'unlabeled' && (
+        <div className="p-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-1.5">
+          <AlertTriangle size={13} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+          <span>Cần tối thiểu <strong>{minSegmentationRaters}</strong> người gán hợp lệ trước khi duyệt (hiện có <strong>{validRaterCount}/{minSegmentationRaters}</strong>). Vẫn có thể gửi yêu cầu sửa nếu cần.</span>
+        </div>
+      )}
       {hasStaleHistory && (
         <div className="p-2 rounded border border-amber-200 bg-amber-50 text-[11px] text-amber-900 flex items-start gap-1.5">
           <AlertTriangle size={13} className="shrink-0 mt-0.5 text-amber-600" />

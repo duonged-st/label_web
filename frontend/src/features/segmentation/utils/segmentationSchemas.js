@@ -41,8 +41,11 @@ export const SegmentationProjectMetadataSchema = z.object({
 }).passthrough();
 
 export const ReviewProjectSchema = z.object({
+  minSegmentationRaters: z.int().min(1).max(50).optional(),
   images: z.array(image.extend({
     raterIds: z.array(id),
+    validRaterCount: z.int().min(0).optional(),
+    incompleteRaterCount: z.int().min(0).optional(),
     reviewStatus,
     snapshot: z.string(),
     finalMaskVersion: z.int().positive().nullish()
@@ -53,6 +56,9 @@ export const ReviewProjectSchema = z.object({
 const rater = z.looseObject({ userId: id, username: z.string() });
 const reviewImage = z.looseObject({
   imageId: id,
+  minSegmentationRaters: z.int().min(1).max(50).optional(),
+  validRaterCount: z.int().min(0).optional(),
+  incompleteRaterCount: z.int().min(0).optional(),
   classes,
   review: z.looseObject({ status: reviewStatus, snapshot: z.string() }),
   annotations: z.array(rater.extend({

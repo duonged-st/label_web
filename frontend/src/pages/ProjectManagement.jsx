@@ -4,6 +4,7 @@ import { useProjectManagement } from '../features/projects/hooks/useProjectManag
 import CreateProjectCard from '../features/projects/components/CreateProjectCard';
 import ProjectListPanel from '../features/projects/components/ProjectListPanel';
 import ProjectSplitConfigPanel from '../features/projects/components/ProjectSplitConfigPanel';
+import ProjectSegmentationConfigPanel from '../features/projects/components/ProjectSegmentationConfigPanel';
 import ProjectAccessPanel from '../features/projects/components/ProjectAccessPanel';
 
 export default function ProjectManagement() {
@@ -29,6 +30,8 @@ export default function ProjectManagement() {
         <CreateProjectCard
           newDatasetName={state.newDatasetName}
           onChangeName={state.setNewDatasetName}
+          newMinSegmentationRaters={state.newMinSegmentationRaters}
+          onChangeMinSegmentationRaters={state.setNewMinSegmentationRaters}
           onAddDataset={state.handleAddDataset}
           isLoading={state.isLoading}
         />
@@ -68,6 +71,13 @@ export default function ProjectManagement() {
               onAddRatioPart={state.handleAddRatioPart}
               onEvenSplit={state.handleEvenSplit}
               onSaveSplit={state.handleSaveSplit}
+            />
+
+            <ProjectSegmentationConfigPanel
+              key={`${state.selectedProject?._id || 'none'}:${state.selectedProject?.minSegmentationRaters ?? 1}`}
+              selectedProject={state.selectedProject}
+              isSaving={state.isSavingMinRaters}
+              onSaveMinRaters={state.handleSaveMinRaters}
             />
 
             <ProjectAccessPanel

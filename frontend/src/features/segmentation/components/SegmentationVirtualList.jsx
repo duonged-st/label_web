@@ -14,6 +14,7 @@ export default function SegmentationVirtualList({
   overscan = 8,
   className = '',
   testId,
+  onVisibleIdsChange = null,
   renderRow
 }) {
   if (isLoading) {
@@ -49,6 +50,7 @@ export default function SegmentationVirtualList({
         overscan={overscan}
         className={className}
         testId={testId}
+        onVisibleIdsChange={onVisibleIdsChange}
         renderRow={renderRow}
       />
     </Suspense>

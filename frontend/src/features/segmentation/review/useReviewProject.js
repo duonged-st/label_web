@@ -6,6 +6,14 @@ import { requestJson as api, useSelectableList } from '../../../utils/api';
 import { getDraftUserId } from '../utils/segmentationDraft';
 import { findNextPendingImage, shouldAutoSelectReviewImage } from '../utils/segmentationGuards';
 import { parseReviewImage, ReviewProjectSchema } from '../utils/segmentationSchemas';
+import { ALL_CLASSES_ID } from '../utils/consensus';
+import {
+  countReviewStatuses,
+  getValidRaterCount,
+  matchesReviewStatusFilter,
+  normalizeMinRaters,
+  resolveReviewDisplayStatus
+} from '../utils/reviewStatus';
 import { useReviewStore } from './useReviewStore';
 import { useJobScope } from '../../../utils/useJobScope';
 
@@ -37,6 +45,7 @@ export function useReviewProject() {
   const [params] = useSearchParams();
   const requested = useRef(params.get('image'));
   const [projects, selectedProjectId, setSelectedProjectId] = useSelectableList('/projects', setError, params.get('project') || '');
+  const [visibleImageIds, setVisibleImageIds] = useState([]);
   const [activeClassByProject, setActiveClassByProject] = useState({ projectId: '', classId: undefined });
 
   const userId = getDraftUserId(typeof localStorage !== 'undefined' ? localStorage : null);
@@ -56,6 +65,7 @@ export function useReviewProject() {
       }
       return {
         projectId: selectedProjectId,
+        minSegmentationRaters: normalizeMinRaters(parsed.data.minSegmentationRaters),
         images: parsed.data.images,
         classes: parsed.data.classes
       };
@@ -79,7 +89,8 @@ export function useReviewProject() {
     return scope ? scope.filter(readyData.images) : readyData.images;
   }, [readyData, scope]);
   const classes = useMemo(() => readyData?.classes || [], [readyData]);
-  const defaultClassId = classes[0]?.id ?? null;
+  const minSegmentationRaters = readyData?.minSegmentationRaters ?? 1;
+  const defaultClassId = ALL_CLASSES_ID;
   const activeClassId =
     activeClassByProject.projectId === selectedProjectId && activeClassByProject.classId !== undefined
       ? activeClassByProject.classId
@@ -110,22 +121,40 @@ export function useReviewProject() {
   }, [queryClient, queryKey]);
 
   const currentImage = images.find((img) => img._id === selectedImageId);
-  const matchingImages = useMemo(() => images.filter((image) =>
-    image.filename.toLowerCase().includes(search.toLowerCase()) &&
-    (!filterMinTwoRaters || image.raterIds.length >= 2) &&
-    (reviewFilter === 'all' || image.reviewStatus === reviewFilter)
-  ), [images, search, filterMinTwoRaters, reviewFilter]);
+  const scanAllRequested = conflictOnly || reviewFilter === 'conflict';
+  const conflictScanner = useConflictFilter({
+    projectId: selectedProjectId,
+    reload,
+    images,
+    selectedImageId,
+    visibleImageIds,
+    threshold,
+    scanAllRequested,
+    loadImage: loadConflictCandidate
+  });
+  const { conflictByImageId, reportImageConflict, scan, scanning, candidates: conflictCandidates } = conflictScanner;
 
-  const conflictCandidates = useMemo(
-    () => matchingImages.filter((image) => image.raterIds.length >= 2),
-    [matchingImages]
+  const displayStatusById = useMemo(() => {
+    const map = new Map();
+    for (const image of images) {
+      const hasConflict = Boolean(conflictByImageId.get(image._id));
+      map.set(image._id, resolveReviewDisplayStatus(image, minSegmentationRaters, hasConflict));
+    }
+    return map;
+  }, [images, minSegmentationRaters, conflictByImageId]);
+
+  const statusCounts = useMemo(
+    () => countReviewStatuses(images, minSegmentationRaters, conflictByImageId),
+    [images, minSegmentationRaters, conflictByImageId]
   );
-  const scan = useConflictFilter(conflictOnly, conflictCandidates, threshold, loadConflictCandidate);
-  const scanning = conflictOnly && conflictCandidates.length > (scan?.checked || 0);
-  const filteredImages = useMemo(
-    () => (conflictOnly ? matchingImages.filter((image) => scan?.matches.has(image._id)) : matchingImages),
-    [conflictOnly, matchingImages, scan]
-  );
+
+  const filteredImages = useMemo(() => images.filter((image) => {
+    if (!image.filename.toLowerCase().includes(search.toLowerCase())) return false;
+    if (filterMinTwoRaters && getValidRaterCount(image) < 2) return false;
+    const ds = displayStatusById.get(image._id);
+    if (conflictOnly && ds?.key !== 'conflict') return false;
+    return matchesReviewStatusFilter(ds, reviewFilter);
+  }), [images, search, filterMinTwoRaters, conflictOnly, reviewFilter, displayStatusById]);
   const currentIndex = filteredImages.findIndex((image) => image._id === selectedImageId);
 
   useEffect(() => {
@@ -133,8 +162,13 @@ export function useReviewProject() {
       return undefined;
     }
     if (!readyData) return;
-    const next = filteredImages.find(image => image._id === requested.current) ||
-      filteredImages.find((image) => image.reviewStatus === 'pending') || filteredImages[0];
+    const next = filteredImages.find((image) => image._id === requested.current) ||
+      filteredImages.find((image) => {
+        const ds = displayStatusById.get(image._id);
+        return ds && (ds.key === 'pending' || ds.key === 'conflict') && ds.canApproveCount;
+      }) ||
+      filteredImages.find((image) => image.reviewStatus === 'pending') ||
+      filteredImages[0];
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled || useReviewStore.getState().editSession) return;
@@ -142,15 +176,16 @@ export function useReviewProject() {
       setSelectedImageId(next?._id || '');
     });
     return () => { cancelled = true; };
-  }, [currentIndex, filteredImages, loadingList, scanning, savingReview, isEditing, setSelectedImageId, readyData]);
+  }, [currentIndex, filteredImages, displayStatusById, loadingList, scanning, savingReview, isEditing, setSelectedImageId, readyData]);
 
-  const nextPending = !scanning && findNextPendingImage(filteredImages, selectedImageId, currentIndex);
+  const nextPending = !scanning && findNextPendingImage(filteredImages, selectedImageId, currentIndex, displayStatusById);
 
   return {
     jobTitle: scope?.title,
     projects,
     selectedProjectId,
     setSelectedProjectId,
+    minSegmentationRaters,
     images,
     setImages,
     classes,
@@ -161,6 +196,10 @@ export function useReviewProject() {
     conflictCandidates,
     scan,
     scanning,
+    reportImageConflict,
+    setVisibleImageIds,
+    displayStatusById,
+    statusCounts,
     filteredImages,
     currentImage,
     currentIndex,

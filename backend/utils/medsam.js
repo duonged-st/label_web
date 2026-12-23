@@ -61,4 +61,42 @@ async function predictMedSAM(image, { box, width, height }, clientSignal) {
   }
 }
 
-module.exports = { predictMedSAM, validateSamInput };
+async function precomputeMedSAM(image, clientSignal) {
+  const token = String(process.env.AI_SERVICE_TOKEN || '').trim();
+  if (token.length < 32) fail(503, 'Chưa cấu hình kết nối AI service.');
+  // Aborting fetch does not stop Python inference; drain active call cleanly to avoid 429 slot contention.
+  const signal = AbortSignal.timeout(120000);
+  try {
+    const url = new URL('/precompute', process.env.AI_SERVICE_URL || 'http://ai-service:5001');
+    const options = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AI-Service-Token': token },
+      body: JSON.stringify({ image_key: getImageObjectName(image) }),
+      signal
+    };
+    let response, data;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      clientSignal?.throwIfAborted();
+      response = await fetch(url, options);
+      data = await response.json().catch(() => ({}));
+      if (response.status !== 429 || attempt === 5) break;
+      await delay(500, undefined, { signal });
+    }
+    if (!response.ok) {
+      const status = [400, 409, 422, 429, 503].includes(response.status) ? response.status : 502;
+      fail(status, data.message || 'AI service chưa thể chuẩn bị embedding MedSAM.');
+    }
+    return {
+      ready: Boolean(data.ready ?? true),
+      embeddingCached: Boolean(data.embeddingCached),
+      reusedInFlight: Boolean(data.reusedInFlight)
+    };
+  } catch (error) {
+    if (error?.name === 'AbortError' && clientSignal?.aborted) throw error;
+    if (signal.aborted) fail(504, 'Chuẩn bị MedSAM hết thời gian chờ.');
+    if (error.status) throw error;
+    fail(502, 'Không thể kết nối MedSAM. Hãy kiểm tra AI service.');
+  }
+}
+
+module.exports = { predictMedSAM, precomputeMedSAM, validateSamInput };

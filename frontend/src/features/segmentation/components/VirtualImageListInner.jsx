@@ -10,11 +10,13 @@ export default function VirtualImageListInner({
   overscan = 8,
   className = '',
   testId,
+  onVisibleIdsChange = null,
   renderRow
 }) {
   const parentRef = useRef(null);
   const prevSelectedIdRef = useRef(null);
   const prevActiveRef = useRef(active);
+  const prevVisibleKeyRef = useRef('');
 
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -45,6 +47,17 @@ export default function VirtualImageListInner({
   }, [active, selectedId, selectedIndex, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
+
+  useEffect(() => {
+    if (!onVisibleIdsChange) return;
+    const ids = virtualItems
+      .map((vi) => items[vi.index]?._id)
+      .filter(Boolean);
+    const key = ids.join(',');
+    if (key === prevVisibleKeyRef.current) return;
+    prevVisibleKeyRef.current = key;
+    onVisibleIdsChange(ids);
+  }, [virtualItems, items, onVisibleIdsChange]);
 
   return (
     <div ref={parentRef} data-testid={testId} className={`flex-1 overflow-y-auto ${className}`}>

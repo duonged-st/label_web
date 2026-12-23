@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { requestJson as api, downloadBlob } from '../../../utils/api';
 import { acquireImageBlobUrl, naturalSize } from '../../../utils/authImage';
-import { defaultIncludedRaterIds, isExplicitNegativeAnnotation } from '../utils/consensus';
+import { ALL_CLASSES_ID, defaultIncludedRaterIds, isExplicitNegativeAnnotation } from '../utils/consensus';
 import { toast } from '../../../utils/toast';
 import { fetchDecodedFinalMaskPng } from './finalMaskLoader';
 import { loadWithImageAsset } from '../utils/loadWithImageAsset';
@@ -10,6 +10,7 @@ import { useReviewStore } from './useReviewStore';
 
 function layerBitmap(data, key) {
   if (data[key + 'Bitmap']) return data[key + 'Bitmap'];
+  if (!data[key + 'Buffer']) return null;
   const canvas = document.createElement('canvas');
   canvas.width = data.workW;
   canvas.height = data.workH;
@@ -25,7 +26,8 @@ export function useReviewImageSession({
   setActiveClassId,
   setImages,
   setClasses,
-  revokeBaseOverlayUrl
+  revokeBaseOverlayUrl,
+  reportImageConflict = null
 }) {
   const selectedImageId = useReviewStore((s) => s.selectedImageId);
   const reload = useReviewStore((s) => s.reload);
@@ -80,6 +82,7 @@ export function useReviewImageSession({
       setImages,
       setClasses,
       revokeBaseOverlayUrl,
+      reportImageConflict,
       updateEditSession,
       setError,
       setStatus
@@ -105,6 +108,7 @@ export function useReviewImageSession({
       if (data.sessionId !== sessionIdRef.current) {
         data.fillBitmap?.close?.();
         data.conflictBitmap?.close?.();
+        data.overlapBitmap?.close?.();
         return;
       }
 
@@ -142,7 +146,9 @@ export function useReviewImageSession({
           }
         }
         if (data.classIds.length) {
-          callbacksRef.current.setActiveClassId(id => data.classIds.includes(id) ? id : data.classIds[0]);
+          callbacksRef.current.setActiveClassId((id) => (
+            id === ALL_CLASSES_ID || data.classIds.includes(id) ? id : ALL_CLASSES_ID
+          ));
         }
         setWorkerReady(true);
         callbacksRef.current.setStatus(`Đã nạp ${data.raterCount} bản gán nhãn.`);
@@ -151,8 +157,11 @@ export function useReviewImageSession({
           setLayers({
             fillBitmap: layerBitmap(data, 'fill'),
             conflictBitmap: layerBitmap(data, 'conflict'),
+            overlapBitmap: layerBitmap(data, 'overlap'),
             displayKey: data.displayKey,
             analysis: data.analysis,
+            stats: data.stats,
+            imageHasConflict: data.imageHasConflict,
             selectionKey: data.selectionKey,
             threshold: data.threshold
           });
@@ -163,6 +172,7 @@ export function useReviewImageSession({
         } else {
           data.fillBitmap?.close?.();
           data.conflictBitmap?.close?.();
+          data.overlapBitmap?.close?.();
         }
       } else if (data.type === 'isolate') {
         if (data.requestId === isolateReqIdRef.current) {
@@ -209,6 +219,7 @@ export function useReviewImageSession({
   useEffect(() => () => {
     layers?.fillBitmap?.close?.();
     layers?.conflictBitmap?.close?.();
+    layers?.overlapBitmap?.close?.();
   }, [layers]);
 
   useEffect(() => {
@@ -308,15 +319,46 @@ export function useReviewImageSession({
         setDraftFinalMask(data.draftFinalMask || null);
         setFinalMaskHistory(data.finalMaskHistory || []);
         setPreviewSource(data.finalMask ? 'approved' : 'reference');
+        const nextRaterIds = [];
+        const seenCompleted = new Set();
+        for (const ann of data.annotations || []) {
+          const uid = String(ann.userId);
+          if (seenCompleted.has(uid)) continue;
+          seenCompleted.add(uid);
+          nextRaterIds.push(ann.userId);
+        }
+        const nextValidCount = Number.isInteger(data.validRaterCount) && data.validRaterCount >= 0
+          ? data.validRaterCount
+          : nextRaterIds.length;
+        const nextIncompleteCount = Number.isInteger(data.incompleteRaterCount) && data.incompleteRaterCount >= 0
+          ? data.incompleteRaterCount
+          : new Set(
+              (data.incompleteAnnotations || [])
+                .map((ann) => String(ann.userId))
+                .filter((uid) => !seenCompleted.has(uid))
+            ).size;
         callbacksRef.current.setImages((items) =>
           items.map((image) =>
             image._id === selectedImageId &&
-            (image.snapshot !== rev.snapshot || image.reviewStatus !== rev.status)
-              ? { ...image, snapshot: rev.snapshot, reviewStatus: rev.status, raterIds: data.annotations.map((ann) => ann.userId) }
+            (
+              image.snapshot !== rev.snapshot ||
+              image.reviewStatus !== rev.status ||
+              image.validRaterCount !== nextValidCount ||
+              image.incompleteRaterCount !== nextIncompleteCount
+            )
+              ? {
+                  ...image,
+                  snapshot: rev.snapshot,
+                  reviewStatus: rev.status,
+                  raterIds: nextRaterIds,
+                  validRaterCount: nextValidCount,
+                  incompleteRaterCount: nextIncompleteCount
+                }
               : image
           )
         );
         callbacksRef.current.setMode('consensus');
+        callbacksRef.current.setActiveClassId(ALL_CLASSES_ID);
 
         workerRef.current?.postMessage({
           type: 'load',
@@ -390,7 +432,7 @@ export function useReviewImageSession({
 
     const userIds = Array.from(includedUserIds);
 
-    if (activeClassId) {
+    if (activeClassId !== null && activeClassId !== undefined && activeClassId !== '') {
       const reqId = ++layersReqIdRef.current;
       workerRef.current.postMessage({
         type: 'layers',
@@ -406,8 +448,17 @@ export function useReviewImageSession({
     }
   }, [workerReady, threshold, includedUserIds, activeClassId, selectionKey, isEditing, displayKey, visibleUserIds]);
 
+  // Report current image conflict state back to the lazy conflict scanner (zero extra HTTP requests).
+  // Uses the exact same canonical predicate (hasVoteConflict over all completed raters) as hasReviewConflict.
   useEffect(() => {
-    if (workerReady && workerRef.current && !isEditing && mode === 'isolated' && activeClassId) {
+    if (!reportImageConflict || !review || !layers || review.imageId !== selectedImageId) return;
+    if (layers.threshold !== threshold) return;
+    if (annotations.length < 2 || typeof layers.imageHasConflict !== 'boolean') return;
+    reportImageConflict(selectedImageId, review.snapshot, threshold, layers.imageHasConflict);
+  }, [reportImageConflict, review, layers, selectedImageId, threshold, annotations.length]);
+
+  useEffect(() => {
+    if (workerReady && workerRef.current && !isEditing && mode === 'isolated' && activeClassId && activeClassId !== ALL_CLASSES_ID) {
       const reqId = ++isolateReqIdRef.current;
       workerRef.current.postMessage({
         type: 'isolate',
