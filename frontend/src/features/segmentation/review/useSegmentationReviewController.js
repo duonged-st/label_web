@@ -30,6 +30,10 @@ export function useSegmentationReviewController() {
   const updateEditSession = useReviewStore((s) => s.updateEditSession);
   const filterMinTwoRaters = useReviewStore((s) => s.filterMinTwoRaters);
   const setFilterMinTwoRaters = useReviewStore((s) => s.setFilterMinTwoRaters);
+  const filterSmallDisagreements = useReviewStore((s) => s.filterSmallDisagreements);
+  const setFilterSmallDisagreements = useReviewStore((s) => s.setFilterSmallDisagreements);
+  const minDisagreementAreaPx = useReviewStore((s) => s.minDisagreementAreaPx);
+  const setMinDisagreementAreaPx = useReviewStore((s) => s.setMinDisagreementAreaPx);
   const reviewFilter = useReviewStore((s) => s.reviewFilter);
   const setReviewFilter = useReviewStore((s) => s.setReviewFilter);
   const conflictOnly = useReviewStore((s) => s.conflictOnly);
@@ -317,6 +321,10 @@ export function useSegmentationReviewController() {
     editSession,
     filterMinTwoRaters,
     setFilterMinTwoRaters,
+    filterSmallDisagreements,
+    setFilterSmallDisagreements,
+    minDisagreementAreaPx,
+    setMinDisagreementAreaPx,
     reviewFilter,
     setReviewFilter,
     conflictOnly,

@@ -5,7 +5,7 @@ import {
   roiToMask, viewportToImage, zoomAt,
 } from '../src/features/segmentation/utils/segmentation.js';
 import { ALL_CLASSES_ID, buildLayers, consensusMaskFullRes, countVotes, defaultIncludedRaterIds, hasReviewConflict, hasVoteConflict } from '../src/features/segmentation/utils/consensus.js';
-import { analyzeAgreement, analyzeAllClassesAgreement, paintOverlay } from '../src/features/segmentation/utils/reviewAgreement.js';
+import { analyzeAgreement, analyzeAllClassesAgreement, filterDisagreementRegions, paintOverlay } from '../src/features/segmentation/utils/reviewAgreement.js';
 import {
   cameraToTransform,
   fitCamera,
@@ -213,12 +213,26 @@ test('resolveReviewDisplayStatus enforces priority order, k/N progress and synch
 
   const p = resolveReviewDisplayStatus(images[3], minRaters, false);
   assert.equal(p.key, 'pending');
-  assert.equal(p.label, 'Chờ duyệt (3/3)');
+  assert.equal(p.label, 'Chờ duyệt · 3 người gán');
   assert.equal(p.canApproveCount, true);
 
   assert.equal(resolveReviewDisplayStatus(images[4], minRaters, false).label, 'Đang gán (1/3)');
   assert.equal(resolveReviewDisplayStatus(images[5], minRaters, false).label, 'Đang gán (0/3)');
   assert.equal(resolveReviewDisplayStatus(images[6], minRaters, false).label, 'Chưa gán');
+
+  // Above-threshold counts NEVER render as 3/1 or 5/3!
+  const threeOfOne = resolveReviewDisplayStatus({ _id: 'x1', reviewStatus: 'pending', validRaterCount: 3 }, 1, false);
+  assert.equal(threeOfOne.label, 'Chờ duyệt · 3 người gán');
+  assert.ok(!threeOfOne.label.includes('/'));
+  const fiveOfThreePending = resolveReviewDisplayStatus({ _id: 'x2', reviewStatus: 'pending', validRaterCount: 5 }, 3, false);
+  assert.equal(fiveOfThreePending.label, 'Chờ duyệt · 5 người gán');
+  const threeOfOneConflict = resolveReviewDisplayStatus({ _id: 'x3', reviewStatus: 'pending', validRaterCount: 3 }, 1, true);
+  assert.equal(threeOfOneConflict.label, 'Có bất đồng · 3 người gán');
+  assert.ok(!threeOfOneConflict.label.includes('/'));
+  const fiveOfThreeConflict = resolveReviewDisplayStatus({ _id: 'x4', reviewStatus: 'pending', validRaterCount: 5 }, 3, true);
+  assert.equal(fiveOfThreeConflict.label, 'Có bất đồng · 5 người gán');
+  const threeOfThreeConflict = resolveReviewDisplayStatus({ _id: 'x5', reviewStatus: 'pending', validRaterCount: 3 }, 3, true);
+  assert.equal(threeOfThreeConflict.label, 'Có bất đồng · 3 người gán');
 
   const counts = countReviewStatuses(images, minRaters, conflicts);
   assert.deepEqual(counts, {
@@ -273,6 +287,57 @@ test('Draft/ROI-only images show Đang gán (0/N) including fallback from incomp
   assert.equal(resolveReviewDisplayStatus(fallbackDraft, 3, false).label, 'Đang gán (0/3)');
   const overlapWithCompleted = { _id: 'd3', reviewStatus: 'unlabeled', raterIds: ['u1'], validRaterCount: 0, incompleteAnnotations: [{ userId: 'u1' }] };
   assert.equal(resolveReviewDisplayStatus(overlapWithCompleted, 3, false).key, 'unlabeled');
+});
+
+test('disagreementRatio handles empty masks, 100% consensus, partial and multi-label disagreements', () => {
+  // Empty masks -> null
+  const emptySingle = analyzeAgreement([[0, 0, 0, 0], [0, 0, 0, 0]], 1, 4, 1, 4, 1);
+  assert.equal(emptySingle.unionPixels, 0);
+  assert.equal(emptySingle.disputedPixels, 0);
+  assert.equal(emptySingle.disagreementRatio, null);
+  const emptyAll = analyzeAllClassesAgreement([[0, 0, 0, 0], [0, 0, 0, 0]], 4, 1, 4, 1);
+  assert.equal(emptyAll.unionPixels, 0);
+  assert.equal(emptyAll.disputedPixels, 0);
+  assert.equal(emptyAll.disagreementRatio, null);
+
+  // 100% consensus -> 0
+  const agreeSingle = analyzeAgreement([[1, 1, 0, 0], [1, 1, 0, 0]], 1, 4, 1, 8, 2);
+  assert.equal(agreeSingle.unionPixels, 2);
+  assert.equal(agreeSingle.disputedPixels, 0);
+  assert.equal(agreeSingle.disagreementRatio, 0);
+  const agreeAll = analyzeAllClassesAgreement([[1, 2, 0, 0], [1, 2, 0, 0]], 4, 1, 8, 2);
+  assert.equal(agreeAll.unionPixels, 2);
+  assert.equal(agreeAll.disputedPixels, 0);
+  assert.equal(agreeAll.disagreementRatio, 0);
+
+  // Partial disagreement: 2 of 4 union pixels agree, 2 disagree -> 0.5
+  const partialSingle = analyzeAgreement([[1, 1, 1, 0], [0, 1, 1, 1]], 1, 4, 1, 8, 2);
+  assert.equal(partialSingle.unionPixels, 4);
+  assert.equal(partialSingle.disputedPixels, 2);
+  assert.equal(partialSingle.disagreementRatio, 0.5);
+  assert.equal(partialSingle.regions[0].fullArea, 4);
+
+  // Multi-label disagreement: p0 agree(1), p1 tie(1 vs 2), p2 empty, p3 only r1(2) -> union=3, disputed=2 -> 2/3
+  const multiAll = analyzeAllClassesAgreement([[1, 1, 0, 2], [1, 2, 0, 0]], 4, 1, 4, 1);
+  assert.equal(multiAll.unionPixels, 3);
+  assert.equal(multiAll.disputedPixels, 2);
+  assert.ok(Math.abs(multiAll.disagreementRatio - 2 / 3) < 1e-12);
+});
+
+test('filterDisagreementRegions keeps original list intact and filters only displayed small regions', () => {
+  const input = [
+    { area: 100, fullArea: 400, label: 'Lớn' },
+    { area: 3, fullArea: 12, label: 'Nhỏ' }
+  ];
+  const off = filterDisagreementRegions(input, { enabled: false, minAreaPx: 50 });
+  assert.equal(off.regions.length, 2);
+  assert.equal(off.hiddenCount, 0);
+
+  const on = filterDisagreementRegions(input, { enabled: true, minAreaPx: 50 });
+  assert.equal(on.regions.length, 1);
+  assert.equal(on.regions[0].label, 'Lớn');
+  assert.equal(on.hiddenCount, 1);
+  assert.equal(input.length, 2); // never mutates original data
 });
 
 test('finalMaskViewport keeps image coordinates aligned across zoom, pan and pane sizes', () => {

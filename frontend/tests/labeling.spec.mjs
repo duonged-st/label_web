@@ -483,11 +483,11 @@ test('Opening 2/3-agree image below threshold stays Chờ duyệt, reviewer keep
   const filterGroup = page.getByRole('group', { name: 'Lọc theo trạng thái ảnh' });
   const list = page.getByTestId('review-image-list');
 
-  // Lower warning threshold to 60%: 2/3 (66.7%) >= 60% -> MUST remain Chờ duyệt (3/3), NOT flip to Có bất đồng!
+  // Lower warning threshold to 60%: 2/3 (66.7%) >= 60% -> MUST remain Chờ duyệt · 3 người gán, NOT flip to Có bất đồng!
   await page.getByText('Cảnh báo và thống kê theo nhãn').click();
   await page.locator('input[type="range"][min="0.5"][max="1.0"]').fill('0.6');
   await page.waitForTimeout(300);
-  await expect(list.getByText('Chờ duyệt (3/3)')).toBeVisible();
+  await expect(list.getByText('Chờ duyệt · 3 người gán')).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Chờ duyệt \(1\)/ })).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Có bất đồng \(0\)/ })).toBeVisible();
 
@@ -504,6 +504,98 @@ test('Opening 2/3-agree image below threshold stays Chờ duyệt, reviewer keep
   await expect(list.getByText('Đang gán (0/3)')).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Đang gán \(1\)/ })).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Chưa gán \(0\)/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('Review shows disagreement area ratio %, filters small regions without changing totals, and formats 3/1 as 3 người gán', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const big = { id: 'big', classId: 1, type: 'polygon', visible: true, strokes: [], points: [{ x: 20, y: 20 }, { x: 100, y: 20 }, { x: 100, y: 100 }, { x: 20, y: 100 }] };
+  const smallA = { id: 'sa', classId: 1, type: 'polygon', visible: true, strokes: [], points: [{ x: 150, y: 150 }, { x: 154, y: 150 }, { x: 154, y: 154 }, { x: 150, y: 154 }] };
+  const medB = { id: 'mb', classId: 1, type: 'polygon', visible: true, strokes: [], points: [{ x: 180, y: 40 }, { x: 200, y: 40 }, { x: 200, y: 60 }, { x: 180, y: 60 }] };
+  const imgDiff = { _id: 'diff', projectId: 'demo', filename: 'diff_3of1.png', raterIds: ['a', 'b', 'c'], validRaterCount: 3, reviewStatus: 'pending', snapshot: 'sd1' };
+  const imgSame = { _id: 'same', projectId: 'demo', filename: 'agree_100.png', raterIds: ['a', 'b', 'c'], validRaterCount: 3, reviewStatus: 'pending', snapshot: 'ss1' };
+
+  await page.addInitScript(() => {
+    const token = btoa(JSON.stringify({ userId: 'user', role: 'admin', exp: Date.now() / 1000 + 3600 }));
+    localStorage.setItem('token', 'mock.' + token + '.mock');
+    localStorage.setItem('userRole', 'admin');
+    localStorage.setItem('user', JSON.stringify({ username: 'reviewer', role: 'admin' }));
+  });
+
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/file') || path.includes('/thumbnail')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#555"/></svg>'
+      });
+    }
+    if (path === '/api/projects') return route.fulfill({ json: [{ _id: 'demo', name: 'Demo', labels: ['A1'], minSegmentationRaters: 1 }] });
+    if (path === '/api/segmentation/review/projects/demo') {
+      return route.fulfill({ json: { minSegmentationRaters: 1, classes, images: [imgDiff, imgSame] } });
+    }
+    if (path === '/api/segmentation/review/images/diff') {
+      return route.fulfill({
+        json: {
+          classes, imageId: 'diff', minSegmentationRaters: 1, validRaterCount: 3, incompleteRaterCount: 0,
+          annotations: [
+            { userId: 'a', username: 'alice', imageId: 'diff', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6416, maskClassIds: [1], regions: [big, smallA] },
+            { userId: 'b', username: 'bob', imageId: 'diff', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6800, maskClassIds: [1], regions: [big, medB] },
+            { userId: 'c', username: 'carol', imageId: 'diff', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6400, maskClassIds: [1], regions: [big] }
+          ],
+          review: { status: 'pending', snapshot: 'sd1', version: 0 }
+        }
+      });
+    }
+    if (path === '/api/segmentation/review/images/same') {
+      return route.fulfill({
+        json: {
+          classes, imageId: 'same', minSegmentationRaters: 1, validRaterCount: 3, incompleteRaterCount: 0,
+          annotations: ['a', 'b', 'c'].map((uid) => ({
+            userId: uid, username: uid, imageId: 'same', projectId: 'demo', classes, revision: 1, annotationState: 'annotated', width: 256, height: 256, maskPixelCount: 6400, maskClassIds: [1], regions: [big]
+          })),
+          review: { status: 'pending', snapshot: 'ss1', version: 0 }
+        }
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/segmentation-review?project=demo&image=diff');
+  const list = page.getByTestId('review-image-list');
+  const ratioBox = page.getByTestId('disagreement-area-ratio');
+  const regionList = page.getByTestId('disagreement-region-list');
+
+  // 3/1 MUST display as "Có bất đồng · 3 người gán" / "Chờ duyệt · 3 người gán", NEVER "3/1"!
+  await expect(list.getByText('Có bất đồng · 3 người gán')).toBeVisible();
+  await expect(list.getByText('Chờ duyệt · 3 người gán')).toBeVisible();
+  await expect(list).not.toContainText('3/1');
+
+  // Ratio & both regions visible by default (filter OFF)
+  await expect(regionList.getByRole('button')).toHaveCount(2);
+  const ratioValue = ratioBox.locator('strong');
+  const ratioBefore = await ratioValue.textContent();
+  expect(ratioBefore).toMatch(/%$/);
+  expect(ratioBefore).not.toBe('0%');
+
+  // Turn ON small-region filter (default 25 px²) -> hides 16 px² region, keeps total=2 and ratio unchanged!
+  await page.getByLabel('Lọc vùng bất đồng nhỏ').check();
+  await expect(regionList.getByRole('button')).toHaveCount(1);
+  await expect(page.getByRole('heading', { name: /Vùng bất đồng\s+2$/ })).toBeVisible();
+  await expect(ratioValue).toHaveText(ratioBefore);
+  await expect(page.getByText('2 vùng bất đồng', { exact: true })).toBeVisible();
+
+  // Navigate next visible region button works
+  await page.getByRole('button', { name: 'Vùng bất đồng tiếp' }).click();
+
+  // Single-label mode also shows ratio
+  await page.locator('#review-label').selectOption('1');
+  await expect(ratioValue).toHaveText(ratioBefore);
+
+  // 100% consensus image shows 0%
+  await list.getByText('agree_100.png').click();
+  await expect(ratioValue).toHaveText('0%');
   expect(errors).toEqual([]);
 });
 

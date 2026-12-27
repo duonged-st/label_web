@@ -1,5 +1,7 @@
-import { Download, Eye, EyeOff, LocateFixed, Sliders, Filter, FileText, Loader2, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronLeft, ChevronRight, Download, Eye, EyeOff, LocateFixed, Sliders, Filter, FileText, Loader2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { ALL_CLASSES_ID, formatAgreement, isEmptyMaskAnnotation, isExplicitNegativeAnnotation, raterStyle } from '../utils/consensus';
+import { filterDisagreementRegions } from '../utils/reviewAgreement';
 
 const percent = value => Number.isFinite(value) ? (value * 100).toLocaleString('vi-VN', { maximumFractionDigits: 1 }) + '%' : '—';
 
@@ -23,6 +25,10 @@ export default function ReviewPanel({
   threshold = 0.7,
   setThreshold,
   analysis,
+  filterSmallDisagreements = false,
+  onToggleFilterSmallDisagreements,
+  minDisagreementAreaPx = 25,
+  onChangeMinDisagreementAreaPx,
   visibleUserIds,
   onToggleVisibility,
   onFocusRegion,
@@ -73,6 +79,18 @@ export default function ReviewPanel({
   const active = isAllClasses ? null : classes.find(cls => cls.id === activeClassId);
   const visible = visibleUserIds.length;
   const marked = new Set(classStats.filter(item => item.any).map(item => item.classId));
+  const { regions: displayedRegions, hiddenCount: hiddenRegionCount } = filterDisagreementRegions(
+    analysis?.regions || [],
+    { enabled: filterSmallDisagreements, minAreaPx: minDisagreementAreaPx }
+  );
+  const [regionCursor, setRegionCursor] = useState(-1);
+  const navigateRegion = (delta) => {
+    if (!displayedRegions.length) return;
+    const base = regionCursor >= 0 && regionCursor < displayedRegions.length ? regionCursor : (delta > 0 ? -1 : 0);
+    const next = (base + delta + displayedRegions.length) % displayedRegions.length;
+    setRegionCursor(next);
+    onFocusRegion(displayedRegions[next]);
+  };
   return (
     <aside className="w-72 xl:w-80 2xl:w-[330px] h-full bg-white dark:bg-gray-900 border-l border-gray-200 dark:border-gray-700 text-sm text-gray-900 dark:text-gray-100 overflow-y-auto">
       {mode !== 'preview' && (
@@ -190,15 +208,116 @@ export default function ReviewPanel({
                 {analysis?.pairs === 0 && <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Không có mask cho nhãn này.</p>}
               </>
             )}
+            <div
+              className="mt-2.5 flex items-center justify-between gap-2 rounded-md border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60 px-2.5 py-2 text-xs"
+              title="Tỷ lệ diện tích bất đồng = số pixel bất đồng / số pixel thuộc hợp các mask đang xét × 100"
+              data-testid="disagreement-area-ratio"
+            >
+              <span className="text-gray-600 dark:text-gray-300">Tỷ lệ diện tích bất đồng</span>
+              <strong className={`tabular-nums text-sm ${
+                Number.isFinite(analysis?.disagreementRatio) && analysis.disagreementRatio > 0
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-emerald-700 dark:text-emerald-300'
+              }`}>
+                {percent(analysis?.disagreementRatio)}
+              </strong>
+            </div>
+            {isAllClasses && analysis?.unionPixels === 0 && (
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Chưa có pixel mask nào.</p>
+            )}
           </section>
           <section className="px-4 pt-3 pb-1">
-            <h2 className="font-bold text-base mb-2">Vùng bất đồng <span className="rounded bg-amber-100 dark:bg-amber-900/60 px-2 text-amber-900 dark:text-amber-200 text-sm ml-1">{analysis?.total ?? '…'}</span></h2>
-            <div className="space-y-1.5 max-h-44 overflow-y-auto">
-              {analysis?.regions.map((region, index) => (
-                <button key={index} onClick={() => onFocusRegion(region)}
-                  className="flex items-center w-full gap-2 rounded-md px-3 py-2 border border-gray-200 dark:border-gray-700 hover:bg-blue-50 dark:hover:bg-blue-950/60 focus:bg-blue-100 dark:focus:bg-blue-950 focus:border-blue-300 text-left">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h2 className="font-bold text-base">
+                Vùng bất đồng{' '}
+                <span className="rounded bg-amber-100 dark:bg-amber-900/60 px-2 text-amber-900 dark:text-amber-200 text-sm ml-1">
+                  {analysis?.total ?? '…'}
+                </span>
+              </h2>
+              {displayedRegions.length > 0 && (
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigateRegion(-1)}
+                    title="Vùng bất đồng trước"
+                    aria-label="Vùng bất đồng trước"
+                    className="p-1 rounded border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateRegion(1)}
+                    title="Vùng bất đồng tiếp"
+                    aria-label="Vùng bất đồng tiếp"
+                    className="p-1 rounded border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  aria-label="Lọc vùng bất đồng nhỏ"
+                  checked={filterSmallDisagreements}
+                  onChange={(e) => {
+                    setRegionCursor(-1);
+                    onToggleFilterSmallDisagreements?.(e.target.checked);
+                  }}
+                  className="accent-blue-600"
+                />
+                <span>Ẩn vùng nhỏ</span>
+              </label>
+              {filterSmallDisagreements && (
+                <label className="inline-flex items-center gap-1">
+                  <span>≥</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    aria-label="Diện tích vùng bất đồng tối thiểu (px²)"
+                    value={minDisagreementAreaPx}
+                    onChange={(e) => {
+                      const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                      setRegionCursor(-1);
+                      onChangeMinDisagreementAreaPx?.(val);
+                    }}
+                    className="w-16 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-1.5 py-0.5 text-xs tabular-nums"
+                  />
+                  <span>px²</span>
+                </label>
+              )}
+            </div>
+            {filterSmallDisagreements && hiddenRegionCount > 0 && (
+              <p className="text-[11px] text-gray-500 dark:text-gray-400 mb-1.5">
+                Đang hiển thị {displayedRegions.length}/{analysis?.regions?.length || 0} vùng (ẩn {hiddenRegionCount} vùng nhỏ; không đổi số liệu gốc).
+              </p>
+            )}
+            <div className="space-y-1.5 max-h-44 overflow-y-auto" data-testid="disagreement-region-list">
+              {displayedRegions.map((region, index) => (
+                <button
+                  key={index}
+                  type="button"
+                  onClick={() => {
+                    setRegionCursor(index);
+                    onFocusRegion(region);
+                  }}
+                  className={`flex items-center w-full gap-2 rounded-md px-3 py-2 border text-left ${
+                    regionCursor === index
+                      ? 'border-blue-400 bg-blue-50 dark:bg-blue-950/70'
+                      : 'border-gray-200 dark:border-gray-700 hover:bg-blue-50 dark:hover:bg-blue-950/60 focus:bg-blue-100 dark:focus:bg-blue-950 focus:border-blue-300'
+                  }`}
+                >
                   <span className="tabular-nums shrink-0">{String(index + 1).padStart(2, '0')}</span>
-                  <span className="truncate">{region.label}</span>
+                  <span className="truncate flex-1">{region.label}</span>
+                  {Number.isFinite(region.fullArea) && (
+                    <span className="text-[11px] text-gray-500 dark:text-gray-400 tabular-nums shrink-0">
+                      {region.fullArea.toLocaleString('vi-VN')} px²
+                    </span>
+                  )}
                   {isAllClasses && region.classIds?.length > 0 && (
                     <span className="flex items-center gap-0.5 shrink-0">
                       {region.classIds.slice(0, 4).map((cid) => {
@@ -214,10 +333,15 @@ export default function ReviewPanel({
                       })}
                     </span>
                   )}
-                  <LocateFixed className="ml-auto shrink-0" size={16}/>
+                  <LocateFixed className="shrink-0" size={16}/>
                 </button>
               ))}
             </div>
+            {filterSmallDisagreements && displayedRegions.length === 0 && (analysis?.total || 0) > 0 && (
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                Không có vùng hiển thị ≥ {minDisagreementAreaPx} px² (dữ liệu gốc vẫn có {analysis.total} vùng bất đồng).
+              </p>
+            )}
             {analysis?.total > analysis?.regions.length && <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">Hiện 30 vùng lớn nhất.</p>}
           </section>
         </>

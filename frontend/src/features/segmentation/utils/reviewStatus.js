@@ -62,8 +62,8 @@ export function getIncompleteRaterCount(image) {
  * Priority order when an image matches multiple conditions:
  * 1. approved ("Đã duyệt")
  * 2. changes_requested ("Yêu cầu sửa")
- * 3. conflict ("Có bất đồng (k/N)") — when k >= 2 and conflict detected
- * 4. pending ("Chờ duyệt (k/N)") — when k >= N
+ * 3. conflict ("Có bất đồng (k/N)" when k < N, or "Có bất đồng · k người gán" when k >= N)
+ * 4. pending ("Chờ duyệt · k người gán") — when k >= N
  * 5. in_progress ("Đang gán (k/N)") — when 0 < k < N or (k === 0 and incomplete > 0)
  * 6. unlabeled ("Chưa gán") — when k === 0 and incomplete === 0
  */
@@ -82,10 +82,13 @@ export function resolveReviewDisplayStatus(image, minSegmentationRaters = 1, has
     return { key: 'changes_requested', label: 'Yêu cầu sửa', validCount, minRaters, canApproveCount, tone: 'amber' };
   }
   if (validCount >= 2 && hasConflict === true) {
-    return { key: 'conflict', label: `Có bất đồng (${progress})`, validCount, minRaters, canApproveCount, tone: 'red' };
+    const label = canApproveCount
+      ? `Có bất đồng · ${validCount} người gán`
+      : `Có bất đồng (${progress})`;
+    return { key: 'conflict', label, validCount, minRaters, canApproveCount, tone: 'red' };
   }
   if (validCount >= minRaters && validCount > 0) {
-    return { key: 'pending', label: `Chờ duyệt (${progress})`, validCount, minRaters, canApproveCount: true, tone: 'blue' };
+    return { key: 'pending', label: `Chờ duyệt · ${validCount} người gán`, validCount, minRaters, canApproveCount: true, tone: 'blue' };
   }
   if (validCount > 0 || incompleteCount > 0) {
     return { key: 'in_progress', label: `Đang gán (${progress})`, validCount, minRaters, canApproveCount: false, tone: 'slate' };

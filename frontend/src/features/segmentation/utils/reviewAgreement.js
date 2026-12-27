@@ -1,3 +1,13 @@
+export function filterDisagreementRegions(regions, { enabled = false, minAreaPx = 0 } = {}) {
+  if (!Array.isArray(regions)) return { regions: [], hiddenCount: 0 };
+  const threshold = Number(minAreaPx);
+  if (!enabled || !Number.isFinite(threshold) || threshold <= 0) {
+    return { regions, hiddenCount: 0 };
+  }
+  const filtered = regions.filter((region) => (region.fullArea ?? region.area ?? 0) >= threshold);
+  return { regions: filtered, hiddenCount: regions.length - filtered.length };
+}
+
 // Only the working-resolution review rasters are read here. Never mutate the source masks.
 export function analyzeAgreement(rasters, classId, width, height, fullWidth, fullHeight) {
   const n = rasters.length;
@@ -6,6 +16,7 @@ export function analyzeAgreement(rasters, classId, width, height, fullWidth, ful
   const voters = new Uint32Array(n);
   const tags = new Uint8Array(width * height);
   let disputed = 0;
+  let unionPixels = 0;
   for (let p = 0; p < tags.length; p++) {
     let count = 0;
     let other = false;
@@ -20,12 +31,16 @@ export function analyzeAgreement(rasters, classId, width, height, fullWidth, ful
       voters[count++] = i;
     }
     if (!count) continue;
+    unionPixels += 1;
     if (count === n) tags[p] = 1;
     else {
       tags[p] = other ? 4 : count === 1 ? 2 : 3;
       disputed++;
     }
   }
+  const disputedPixels = disputed;
+  const disagreementRatio = unionPixels > 0 ? disputedPixels / unionPixels : null;
+  const areaScale = (fullWidth / width) * (fullHeight / height);
 
   let dice = 0, iou = 0, pairs = 0;
   for (let i = 0; i < n; i++) {
@@ -72,6 +87,8 @@ export function analyzeAgreement(rasters, classId, width, height, fullWidth, ful
     if (regions.length === 30 && tail <= regions[29].area) continue;
     regions.push({
       area: tail,
+      fullArea: Math.round(tail * areaScale),
+      areaRatio: unionPixels > 0 ? tail / unionPixels : 0,
       label: tag === 4 ? 'Khác nhãn' : adjacent ? 'Khác đường viền' : tag === 2 ? 'Chỉ một người tô' : 'Vùng tách rời',
       x: left * fullWidth / width, y: top * fullHeight / height,
       width: (right - left + 1) * fullWidth / width, height: (bottom - top + 1) * fullHeight / height
@@ -80,7 +97,17 @@ export function analyzeAgreement(rasters, classId, width, height, fullWidth, ful
     if (regions.length > 30) regions.pop();
   }
 
-  return { total, regions, pairs, dice: pairs ? dice / pairs : null, iou: pairs ? iou / pairs : null, scaled: width !== fullWidth || height !== fullHeight };
+  return {
+    total,
+    regions,
+    pairs,
+    dice: pairs ? dice / pairs : null,
+    iou: pairs ? iou / pairs : null,
+    scaled: width !== fullWidth || height !== fullHeight,
+    disputedPixels,
+    unionPixels,
+    disagreementRatio
+  };
 }
 
 export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fullHeight) {
@@ -88,6 +115,7 @@ export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fu
   const pixelCount = width * height;
   const tags = new Uint8Array(pixelCount);
   let disputed = 0;
+  let unionPixels = 0;
 
   if (n >= 2) {
     for (let p = 0; p < pixelCount; p++) {
@@ -106,6 +134,7 @@ export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fu
         else if (value !== firstNonZero) multiClass = true;
       }
 
+      if (paintedCount > 0) unionPixels += 1;
       if (allEqual) {
         if (first) tags[p] = 1;
         continue;
@@ -114,6 +143,9 @@ export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fu
       disputed += 1;
     }
   }
+  const disputedPixels = disputed;
+  const disagreementRatio = unionPixels > 0 ? disputedPixels / unionPixels : null;
+  const areaScale = (fullWidth / width) * (fullHeight / height);
 
   // Single 8-connected flood-fill across all disputed pixels guarantees zero double-counting across labels.
   const queue = new Uint32Array(disputed);
@@ -155,6 +187,8 @@ export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fu
     if (regions.length === 30 && tail <= regions[29].area) continue;
     regions.push({
       area: tail,
+      fullArea: Math.round(tail * areaScale),
+      areaRatio: unionPixels > 0 ? tail / unionPixels : 0,
       classIds: Array.from(classSet).sort((a, b) => a - b),
       label: tag === 4 ? 'Khác nhãn' : adjacent ? 'Khác đường viền' : tag === 2 ? 'Chỉ một người tô' : 'Vùng tách rời',
       x: left * fullWidth / width,
@@ -173,7 +207,10 @@ export function analyzeAllClassesAgreement(rasters, width, height, fullWidth, fu
     dice: null,
     iou: null,
     mode: 'all',
-    scaled: width !== fullWidth || height !== fullHeight
+    scaled: width !== fullWidth || height !== fullHeight,
+    disputedPixels,
+    unionPixels,
+    disagreementRatio
   };
 }
 

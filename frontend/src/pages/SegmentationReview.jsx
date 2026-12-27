@@ -29,6 +29,10 @@ function SegmentationReviewInner() {
     editSession,
     filterMinTwoRaters,
     setFilterMinTwoRaters,
+    filterSmallDisagreements,
+    setFilterSmallDisagreements,
+    minDisagreementAreaPx,
+    setMinDisagreementAreaPx,
     reviewFilter,
     setReviewFilter,
     conflictOnly,
@@ -218,6 +222,10 @@ function SegmentationReviewInner() {
                 setThreshold={setThreshold}
                 saving={savingReview}
                 analysis={analysis}
+                filterSmallDisagreements={filterSmallDisagreements}
+                onToggleFilterSmallDisagreements={setFilterSmallDisagreements}
+                minDisagreementAreaPx={minDisagreementAreaPx}
+                onChangeMinDisagreementAreaPx={setMinDisagreementAreaPx}
                 visibleUserIds={session.visibleUserIds}
                 onToggleVisibility={session.toggleVisibility}
                 onFocusRegion={(region) => viewportRef.current?.focusRegion(region)}
