@@ -84,8 +84,15 @@ services:
       MINIO_PORT: 9000
       MINIO_BUCKET: aimodels
       MEDSAM_CHECKPOINT: /models/medsam_vit_b.pth
+      MEDSAM_LEGACY_CHECKPOINT: /legacy-models/medsam_vit_b.pth
+      MEDSAM_AUTO_DOWNLOAD: ${MEDSAM_AUTO_DOWNLOAD:-true}
+      MEDSAM_DOWNLOAD_URL: ${MEDSAM_DOWNLOAD_URL:-https://zenodo.org/records/10689643/files/medsam_vit_b.pth?download=1}
+      MEDSAM_EXPECTED_SHA256: ${MEDSAM_EXPECTED_SHA256:-34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74}
+      MEDSAM_DOWNLOAD_TIMEOUT_SECONDS: ${MEDSAM_DOWNLOAD_TIMEOUT_SECONDS:-60}
+      MEDSAM_DOWNLOAD_RETRIES: ${MEDSAM_DOWNLOAD_RETRIES:-3}
     volumes:
-      - ./ai-service/models:/models:ro
+      - medsam_models:/models
+      - ./ai-service/models:/legacy-models:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:5001/health', headers={'X-AI-Service-Token': os.getenv('AI_SERVICE_TOKEN', '').strip()}); r = urllib.request.urlopen(req, timeout=4); raise SystemExit(0 if r.status == 200 else 1)"]
       interval: 15s
@@ -128,3 +135,6 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+
+volumes:
+  medsam_models:

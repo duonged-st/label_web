@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 from service.inference import ModelWrapper
+from service.medsam_weights import MedSAMWeightError, ensure_medsam_checkpoint
 from service.model_loaders import load_model_object
 from service.runtime import CUDA_AVAILABLE, TORCH_DEVICE, torch
 
@@ -197,9 +198,18 @@ def preload_medsam() -> None:
         medsam_state.update(status="loading", error=None)
 
     try:
+        def _on_weight_status(status: str) -> None:
+            with models_lock:
+                medsam_state.update(status=status, error=None)
+
+        checkpoint_path = ensure_medsam_checkpoint(
+            MEDSAM_CHECKPOINT,
+            status_callback=_on_weight_status,
+        )
+
         from medsam_model import MedSAM
 
-        medsam_obj = MedSAM(MEDSAM_CHECKPOINT, device=TORCH_DEVICE)
+        medsam_obj = MedSAM(checkpoint_path, device=TORCH_DEVICE)
         dev = getattr(medsam_obj, "device", TORCH_DEVICE)
         is_cuda = getattr(dev, "type", None) == "cuda" or str(dev).startswith("cuda")
         warmup_meta = {
@@ -260,6 +270,19 @@ def preload_medsam() -> None:
             wrapper.model_obj.device,
             warmup_meta.get("warmed_up"),
         )
+    except MedSAMWeightError as exc:
+        logger.error(
+            "[MedSAM] Vô hiệu hóa MedSAM do không chuẩn bị được trọng số "
+            "(các chức năng khác vẫn hoạt động bình thường): %s",
+            exc,
+        )
+        with models_lock:
+            medsam_state.update(
+                status="disabled",
+                error=f"MedSAM đã bị vô hiệu hóa: {exc}",
+            )
+            if load_state is not None:
+                load_state["error"] = exc
     except Exception as exc:
         logger.exception("[MedSAM] Không nạp được trọng số.")
         with models_lock:

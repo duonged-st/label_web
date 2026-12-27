@@ -135,6 +135,8 @@ docker compose up --build
 
 On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. The internal `/health` endpoint reports the selected devices in `gpu.torch_device` and `medsam.device`.
 
+On first startup, `ai-service` automatically downloads `medsam_vit_b.pth` from Zenodo into the persistent `medsam_models` Docker volume (`/models`) and verifies its SHA-256 checksum. Existing valid weights mounted from `./ai-service/models/medsam_vit_b.pth` (`/legacy-models`) are reused and copied into the volume without re-downloading. If downloading fails, only MedSAM is marked `disabled` and all other features continue working. See [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) for optional `MEDSAM_*` environment variables.
+
 After the containers start, open:
 
 | Service                 | URL                          |
@@ -357,7 +359,7 @@ When creating a version release (e.g. `v1.0.0`) on a commit whose services were 
 
 ### 4. Running Prebuilt Images (`docker-compose.prod.yml`)
 
-`docker-compose.prod.yml` preserves the exact service names, ports, internal networking, healthchecks, GPU reservation config, `backend/.env` integration, and volume mounts (`./mongo_data`, `./minio_data`, `./ai-service/models`) of `docker-compose.yml`, while pulling prebuilt images from Docker Hub.
+`docker-compose.prod.yml` preserves the exact service names, ports, internal networking, healthchecks, GPU reservation config, `backend/.env` integration, and volume mounts (`./mongo_data`, `./minio_data`, `medsam_models`, and read-only `./ai-service/models`) of `docker-compose.yml`, while pulling prebuilt images from Docker Hub.
 
 1. Ensure `.env` and `backend/.env` exist and preserve your existing database/MinIO credentials.
 2. Add Docker Hub settings to `.env` (see `.env.example`):

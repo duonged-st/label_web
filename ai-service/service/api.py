@@ -150,8 +150,13 @@ def register_routes(app: Flask) -> None:
     def _medsam_unavailable_message() -> str:
         if medsam_state.get("error"):
             return medsam_state["error"]
-        if medsam_state.get("status") == "warming_up":
+        status = medsam_state.get("status")
+        if status == "downloading":
+            return "MedSAM đang tải trọng số lần đầu. Hãy thử lại sau."
+        if status == "warming_up":
             return "MedSAM đang khởi tạo (warm-up GPU). Hãy thử lại sau."
+        if status == "disabled":
+            return "MedSAM đang bị vô hiệu hóa do thiếu trọng số hợp lệ."
         return "MedSAM đang nạp. Hãy thử lại sau."
 
     @app.route("/precompute", methods=["POST"])

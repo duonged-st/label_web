@@ -21,7 +21,7 @@ class _FakeMedSAM:
 
 
 class ModelCacheConcurrencyTests(unittest.TestCase):
-    def setUp(self):
+    def _reset_state(self):
         with model_cache.models_lock:
             model_cache.active_models.clear()
             model_cache._reserved_slots.clear()
@@ -30,8 +30,18 @@ class ModelCacheConcurrencyTests(unittest.TestCase):
             model_cache.medsam_state.update({"status": "loading", "error": None})
             model_cache._workers_started = False
 
+    def setUp(self):
+        self._reset_state()
+        self._weight_patcher = patch.object(
+            model_cache,
+            "ensure_medsam_checkpoint",
+            side_effect=lambda path, **kw: path,
+        )
+        self._weight_patcher.start()
+        self.addCleanup(self._weight_patcher.stop)
+
     def tearDown(self):
-        self.setUp()
+        self._reset_state()
 
     def test_medsam_slot_reservation_prevents_exceeding_max_slots(self):
         preload_started = threading.Event()

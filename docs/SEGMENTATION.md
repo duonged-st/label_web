@@ -89,7 +89,13 @@ MedSAM nằm trong container **ai-service**. Backend xác thực quyền ảnh t
 
 Code kiến trúc được lấy từ repo MedSAM đã clone, commit d71e8a1a99ad751840a22a7fa3ecfb4166fb1488. Tiền xử lý và decoder theo MedSAM_Inference.py. Nguồn và giấy phép nằm trong ai-service/medsam_vendor/NOTICE và LICENSE.
 
-Đặt trọng số chính thức medsam_vit_b.pth trong ai-service/models/ trước khi chạy. Compose gắn thư mục này chỉ đọc tại /models. Trọng số được tác giả công bố tại https://zenodo.org/records/10689643, MD5 3bb6db55bd0c9ca30b61248bca72f8d6. File trọng số được bỏ qua khi commit và build Docker.
+Khi khởi động lần đầu, `ai-service` tự động kiểm tra trọng số `medsam_vit_b.pth` trong Docker volume riêng `medsam_models` (mount tại `/models`):
+
+- Nếu file đã tồn tại và khớp mã SHA-256 (`34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74`), dịch vụ dùng lại ngay, không tải lại.
+- Nếu máy chủ đã có sẵn trọng số tại `ai-service/models/medsam_vit_b.pth` (mount chỉ đọc tại `/legacy-models`), dịch vụ sẽ xác thực SHA-256 và sao chép an toàn sang volume `medsam_models` để dùng lâu dài (không cần tải lại).
+- Nếu chưa có file hợp lệ và `MEDSAM_AUTO_DOWNLOAD=true` (mặc định), dịch vụ tải từ nguồn chính thức Zenodo (`https://zenodo.org/records/10689643/files/medsam_vit_b.pth?download=1`, MD5 `3bb6db55bd0c9ca30b61248bca72f8d6`, ~375 MB) vào file tạm, có retry/timeout và khóa chống tải trùng, kiểm tra SHA-256 rồi mới đổi tên sang `/models/medsam_vit_b.pth`.
+- Nếu tải hoặc kiểm tra thất bại, chỉ MedSAM được chuyển sang trạng thái `disabled` kèm log rõ ràng; Classification và các chức năng khác vẫn hoạt động bình thường.
+- Trọng số không được đóng gói vào Docker image và luôn được bỏ qua khi commit lên Git. Có thể tắt tự tải hoặc đổi nguồn/timeout/retry bằng các biến `MEDSAM_AUTO_DOWNLOAD`, `MEDSAM_DOWNLOAD_URL`, `MEDSAM_EXPECTED_SHA256`, `MEDSAM_DOWNLOAD_TIMEOUT_SECONDS`, `MEDSAM_DOWNLOAD_RETRIES` trong `.env`.
 
 Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. API health báo trạng thái nạp và thiết bị của MedSAM qua `medsam.device`. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
 
