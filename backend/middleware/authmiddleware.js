@@ -15,10 +15,15 @@ const verifyToken = (req, res, next) => {
     const decoded = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
 
     User.findById(decoded.userId)
-      .select('username role allowedProjects projectPermissions labelingShuffleSeed')
+      .select('username role allowedProjects projectPermissions labelingShuffleSeed +passwordVersion')
       .then((user) => {
         if (!user) {
           return res.status(403).json({ message: 'Người dùng không còn tồn tại!' });
+        }
+
+        // Legacy tokens and accounts both start at zero until the first change.
+        if ((decoded.passwordVersion ?? 0) !== (user.passwordVersion ?? 0)) {
+          return res.status(401).json({ message: 'Mật khẩu đã thay đổi. Vui lòng đăng nhập lại.' });
         }
 
         req.user = {

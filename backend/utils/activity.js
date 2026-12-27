@@ -10,6 +10,7 @@ const actions = {
   upload: 'Tải ảnh lên', delete_image: 'Xóa ảnh', delete_batch: 'Xóa ảnh theo dự án',
   project_create: 'Tạo dự án', project_edit: 'Cập nhật dự án', project_delete: 'Xóa dự án',
   access: 'Đổi quyền theo phần', user_create: 'Tạo tài khoản', user_edit: 'Đổi quyền tài khoản', user_delete: 'Xóa tài khoản',
+  password_change: 'Đổi mật khẩu',
   job_create: 'Giao việc', job_submit: 'Gửi duyệt', job_return: 'Trả lại công việc',
   job_approve: 'Duyệt công việc', job_cancel: 'Hủy công việc',
   api_error: 'Lỗi API', image_error: 'Lỗi tải ảnh', save_error: 'Lỗi lưu', client_error: 'Lỗi trình duyệt'

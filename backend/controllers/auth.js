@@ -85,7 +85,7 @@ function createAuthRouter(options = {}) {
     }
 
     try {
-      const user = await User.findOne({ username });
+      const user = await User.findOne({ username }, '+passwordVersion');
       if (!user) {
         logAuthEvent({ type: 'LOGIN_FAILED', username, role: 'unknown', reason: 'invalid_credentials', req });
         return res.status(400).json({ message: 'Sai tên đăng nhập hoặc mật khẩu!' });
@@ -97,7 +97,7 @@ function createAuthRouter(options = {}) {
       }
       const normalizeRole = String(user.role).toLowerCase();
       const token = jwt.sign(
-        { userId: user._id, role: normalizeRole },
+        { userId: user._id, role: normalizeRole, passwordVersion: user.passwordVersion ?? 0 },
         jwtSecret,
         { algorithm: 'HS256', expiresIn: process.env.JWT_EXPIRES_IN || '1h' }
       );

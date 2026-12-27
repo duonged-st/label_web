@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Navigation from '../components/Navigation';
-import { Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
+import ChangePasswordDialog from '../components/ChangePasswordDialog';
+import { KeyRound, Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
 import { toast } from '../utils/toast';
 
 export default function UserManagement() {
@@ -17,6 +18,7 @@ export default function UserManagement() {
   const [formEmail, setFormEmail] = useState('');
   const [formRole, setFormRole] = useState('user');
   const [formDatasets, setFormDatasets] = useState([]);
+  const [passwordUser, setPasswordUser] = useState(null);
   const [deletingUserId, setDeletingUserId] = useState(null);
 
   useEffect(() => {
@@ -68,6 +70,7 @@ export default function UserManagement() {
   };
 
   const handleCloseModal = () => {
+    setFormPassword('');
     setShowModal(false);
   };
 
@@ -176,7 +179,7 @@ export default function UserManagement() {
     <div className="flex min-h-screen bg-gray-50">
       <Navigation />
 
-      <main className="flex-1 p-6 animate-fade-in">
+      <main className="min-w-0 flex-1 p-6 animate-fade-in">
         <div className="flex justify-between items-center mb-6">
           <div>
             <h1 className="text-2xl font-bold flex items-center gap-2">
@@ -194,7 +197,7 @@ export default function UserManagement() {
           </button>
         </div>
 
-        <div className="bg-white border border-gray-200 rounded overflow-hidden shadow-sm">
+        <div className="bg-white border border-gray-200 rounded overflow-x-auto shadow-sm">
           <table className="w-full">
             <thead className="bg-gray-50 border-b border-gray-200">
               <tr>
@@ -238,12 +241,21 @@ export default function UserManagement() {
                     )}
                   </td>
                   <td className="px-4 py-3">
-                    <div className="flex gap-2">
+                    <div className="flex items-center gap-2 whitespace-nowrap">
                       <button
                         onClick={() => handleOpenEditModal(user)}
                         className="px-3 py-1 text-blue-600 border border-blue-200 hover:bg-blue-50 rounded text-sm transition-colors"
                       >
                         Sửa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPasswordUser(user)}
+                        disabled={isLoading}
+                        aria-label={`Đổi mật khẩu cho ${user.username}`}
+                        className="inline-flex items-center gap-1.5 rounded border border-gray-300 px-2.5 py-1 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50"
+                      >
+                        <KeyRound size={15} /> Đổi mật khẩu
                       </button>
                       <button
                         onClick={() => handleDeleteUser(user._id)}
@@ -261,6 +273,8 @@ export default function UserManagement() {
           </table>
         </div>
       </main>
+
+      {passwordUser && <ChangePasswordDialog user={passwordUser} onClose={() => setPasswordUser(null)} />}
 
       {/* Modal Thêm / Sửa */}
       {showModal && (

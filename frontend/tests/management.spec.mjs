@@ -147,3 +147,83 @@ test('Bug 5: ModelManagement still displays genuine empty state when backend ret
   await expect(page.getByText('Chưa có model nào trong hệ thống.')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
+
+async function passwordPage(page) {
+  await seedAdminAuth(page);
+  const changes = [];
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/api/users' && req.method() === 'GET') {
+      return route.fulfill({ json: [
+        { _id: 'admin-1', username: 'admin', role: 'admin' },
+        { _id: 'r2', username: 'reviewerQA', role: 'reviewer' }
+      ] });
+    }
+    if (path.endsWith('/password')) {
+      changes.push([path, req.method(), req.postDataJSON()]);
+      if (req.postDataJSON().currentPassword !== 'test-admin-password') {
+        return route.fulfill({ status: 403, json: { message: 'Mật khẩu hiện tại của bạn không đúng.' } });
+      }
+      return route.fulfill({ json: { self: path.includes('/admin-1/'), message: 'Đã đổi mật khẩu.' } });
+    }
+    return route.fulfill({ json: path === '/api/projects' ? [] : {} });
+  });
+  await page.goto('/user-management');
+  return changes;
+}
+
+test('Changing another account password validates fields and preserves the admin session', async ({ page }) => {
+  const changes = await passwordPage(page);
+  const open = page.getByRole('button', { name: 'Đổi mật khẩu cho reviewerQA' });
+  const dialog = page.getByRole('dialog');
+  await open.click();
+  await expect(dialog).toContainText('reviewerQA');
+  const save = dialog.getByRole('button', { name: 'Lưu mật khẩu' });
+  const alert = dialog.getByRole('alert');
+  await dialog.locator('#currentPassword').fill('wrong-password');
+  await dialog.locator('#newPassword').fill('short');
+  await dialog.locator('#confirmPassword').fill('other');
+  await save.click();
+  await expect(alert).toContainText('ít nhất 8');
+  await dialog.locator('#newPassword').fill('ế'.repeat(25));
+  await save.click();
+  await expect(alert).toContainText('72 byte');
+  await dialog.locator('#newPassword').fill('test-new-password');
+  await save.click();
+  await expect(alert).toContainText('không khớp');
+  expect(changes).toHaveLength(0);
+  await dialog.locator('#confirmPassword').fill('test-new-password');
+  await save.click();
+  await expect(alert).toContainText('không đúng');
+  await dialog.locator('#currentPassword').fill('test-admin-password');
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  expect(changes).toHaveLength(2);
+  expect(changes[1]).toEqual(['/api/users/r2/password', 'PUT', {
+    currentPassword: 'test-admin-password', newPassword: 'test-new-password'
+  }]);
+  await expect(page).toHaveURL(/user-management$/);
+  await open.click();
+  await expect(dialog.locator('input[type=password]')).toHaveCount(3);
+  for (const field of await dialog.locator('input').all()) await expect(field).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  expect(changes).toHaveLength(2);
+});
+
+test('Changing the signed-in admin password returns to login without resetting the theme', async ({ page }) => {
+  const changes = await passwordPage(page);
+  await page.getByLabel('Giao diện', { exact: true }).selectOption('dark');
+  await page.getByRole('button', { name: 'Đổi mật khẩu cho admin' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.locator('#currentPassword').fill('test-admin-password');
+  await dialog.locator('#newPassword').fill('test-new-password');
+  await dialog.locator('#confirmPassword').fill('test-new-password');
+  await dialog.getByRole('button', { name: 'Lưu mật khẩu' }).click();
+  await expect(page).toHaveURL(/\/login$/);
+  expect(changes).toHaveLength(1);
+  expect(changes[0][0]).toBe('/api/users/admin-1/password');
+  expect(await page.evaluate(() => ['token', 'user', 'userRole'].every(k => !localStorage.getItem(k)))).toBe(true);
+  await expect(page.getByLabel('Giao diện', { exact: true })).toHaveValue('dark');
+});

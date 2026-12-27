@@ -1,13 +1,14 @@
 const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const { rateLimit } = require('express-rate-limit');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const Project = require('../models/Project');
 const Image = require('../models/Image');
 const { getProjectPartIds } = require('../utils/projectAccess');
 const { ensureProjectImageParts } = require('../utils/imageParts');
-const { validateAccountCredentials, normalizeManagedRole } = require('../utils/accountSecurity');
+const { validateAccountCredentials, normalizeManagedRole, validateNewPassword } = require('../utils/accountSecurity');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const router = express.Router();
 
@@ -158,6 +159,57 @@ router.get('/users/me/shuffle-seed', async (req, res) => {
   } catch (error) {
     console.error('Lỗi lấy seed trộn ảnh:', error);
     return res.status(500).json({ message: 'Lỗi server khi lấy seed trộn ảnh' });
+  }
+});
+
+const passwordChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  keyGenerator: req => String(req.user.userId),
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { message: 'Quá nhiều lần đổi mật khẩu thất bại. Vui lòng thử lại sau 15 phút.' }
+});
+
+router.put('/users/:id/password', verifyAdmin, passwordChangeLimiter, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+    return res.status(400).json({ message: 'Mã tài khoản không hợp lệ.' });
+  }
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ message: 'Hãy nhập mật khẩu hiện tại của bạn.' });
+  }
+  const error = validateNewPassword(newPassword);
+  if (error) return res.status(400).json({ message: error });
+
+  try {
+    const admin = await User.findById(req.user.userId).select('password role');
+    if (admin?.role !== 'admin' || !(await bcrypt.compare(currentPassword, admin.password))) {
+      return res.status(403).json({ message: 'Mật khẩu hiện tại của bạn không đúng.' });
+    }
+    const self = admin._id.equals(req.params.id);
+    const target = self ? admin : await User.findById(req.params.id).select('password');
+    if (!target) return res.status(404).json({ message: 'Không tìm thấy tài khoản.' });
+    if (self && await bcrypt.compare(newPassword, admin.password)) {
+      return res.status(400).json({ message: 'Mật khẩu mới phải khác mật khẩu hiện tại.' });
+    }
+
+    // If another change won the race, never overwrite it with a stale request.
+    const password = await bcrypt.hash(newPassword, 10);
+    const result = await User.updateOne(
+      { _id: target._id, password: target.password },
+      { $set: { password }, $inc: { passwordVersion: 1 } }
+    );
+    if (!result.modifiedCount) {
+      return res.status(409).json({ message: 'Tài khoản đã thay đổi. Hãy tải lại trang rồi thử lại.' });
+    }
+    await req.audit?.('password_change', { targetUserId: target._id });
+    return res.json({ self, message: self
+      ? 'Đã đổi mật khẩu. Vui lòng đăng nhập lại.'
+      : 'Đã đổi mật khẩu. Người dùng cần đăng nhập lại.' });
+  } catch {
+    return res.status(500).json({ message: 'Không thể đổi mật khẩu. Vui lòng thử lại.' });
   }
 });
 

@@ -26,6 +26,16 @@ const validateAccountCredentials = (input = {}) => {
   return { username, password, error: null };
 };
 
+function validateNewPassword(password) {
+  if (typeof password !== 'string' || !password.trim() || password.length < MIN_PASSWORD_LENGTH) {
+    return 'Mật khẩu mới phải có ít nhất 8 ký tự và không được chỉ gồm khoảng trắng.';
+  }
+  if (Buffer.byteLength(password, 'utf8') > 72) {
+    return 'Mật khẩu mới không được vượt quá 72 byte UTF-8.';
+  }
+  return null;
+}
+
 const normalizeManagedRole = (role) => {
   const normalizedRole = String(role || 'user').toLowerCase();
   return ['user', 'reviewer', 'admin'].includes(normalizedRole) ? normalizedRole : null;
@@ -33,5 +43,6 @@ const normalizeManagedRole = (role) => {
 
 module.exports = {
   validateAccountCredentials,
+  validateNewPassword,
   normalizeManagedRole
 };

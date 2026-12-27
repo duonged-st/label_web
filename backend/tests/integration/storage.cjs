@@ -24,7 +24,8 @@ before(async () => {
   const { verifyToken } = require('../../middleware/authmiddleware');
   const app = express();
   app.use(express.json());
-  app.use('/api', verifyToken,
+  app.use('/api', require('../../controllers/auth'), verifyToken, require('../../utils/activity').trackActivity,
+    require('../../controllers/user'),
     require('../../controllers/upload'), require('../../controllers/image'),
     require('../../controllers/evaluate'), require('../../controllers/jobs'),
     require('../../controllers/project'), require('../../controllers/segmentation'));
@@ -351,4 +352,60 @@ test('A tied vote with an explicit negative exports background, not the positive
   const mask = await api(admin, 'GET',
     '/segmentation/review/images/' + imageId + '/final-mask/export/png?version=' + version);
   assert.deepEqual([...decodeMaskPng16(mask).pixels], Array(24).fill(0));
+});
+
+test('Admin changes a reviewer password without changing roles, assignments or other sessions', async () => {
+  const bcrypt = require('bcryptjs');
+  const projectId = await newProject();
+  const currentPassword = randomUUID();
+  const oldPassword = randomUUID();
+  const newPassword = randomUUID();
+  const manager = await User.create({ username: randomUUID(), password: await bcrypt.hash(currentPassword, 4), role: 'admin' });
+  const member = await User.create({
+    username: randomUUID(), password: await bcrypt.hash(oldPassword, 4), role: 'reviewer',
+    allowedProjects: [projectId], projectPermissions: [{ projectId, partIds: ['1'] }]
+  });
+  const login = (user, password, status) => api(admin, 'POST', '/login', { username: user.username, password }, status);
+  const path = '/users/' + member.id + '/password';
+  const managerSession = await login(manager, currentPassword);
+  const oldSession = await login(member, oldPassword);
+  const legacySession = { token: jwt.sign({ userId: member.id }, process.env.JWT_SECRET, { expiresIn: '5m' }) };
+  const payload = { currentPassword, newPassword, role: 'admin', allowedProjects: [] };
+  const profile = '/users/me/shuffle-seed';
+  await api(legacySession, 'GET', profile);
+  await api(oldSession, 'PUT', path, payload, 403);
+  await api(managerSession, 'PUT', path, { ...payload, currentPassword: oldPassword }, 403);
+  await api(oldSession, 'GET', profile);
+  const before = await User.findById(member.id).lean();
+  const updated = await api(managerSession, 'PUT', path, payload);
+  assert.equal(updated.self, false);
+  const after = await User.findById(member.id).lean();
+  assert.ok(await bcrypt.compare(newPassword, after.password));
+  assert.deepEqual({ ...after, password: null }, { ...before, password: null });
+  await api(oldSession, 'GET', profile, undefined, 401);
+  await api(legacySession, 'GET', profile, undefined, 401);
+  await login(member, oldPassword, 400);
+  const fresh = await login(member, newPassword);
+  assert.equal(fresh.role, 'reviewer');
+  await api(fresh, 'GET', profile);
+  const users = await api(managerSession, 'GET', '/users');
+  assert.ok(users.every(u => !('password' in u) && !('passwordVersion' in u)));
+  const audit = await require('../../models/ActivityLog').findOne({
+    action: 'password_change', userId: manager.id, targetUserId: member.id
+  }).lean();
+  assert.ok(audit);
+  const output = JSON.stringify([audit, updated, users]);
+  for (const value of [newPassword, oldPassword, currentPassword, after.password]) {
+    assert.equal(output.includes(value), false);
+  }
+
+  const ownPath = '/users/' + manager.id + '/password';
+  await api(managerSession, 'PUT', ownPath, { currentPassword, newPassword: currentPassword }, 400);
+  const nextPassword = randomUUID();
+  const self = await api(managerSession, 'PUT', ownPath, { currentPassword, newPassword: nextPassword });
+  assert.equal(self.self, true);
+  await api(managerSession, 'GET', '/users', undefined, 401);
+  await login(manager, currentPassword, 400);
+  await api(await login(manager, nextPassword), 'GET', '/users');
+  await api(fresh, 'GET', profile);
 });
