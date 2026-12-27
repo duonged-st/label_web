@@ -20,4 +20,6 @@ Ví dụ ảnh có ba người gán: An chọn U + Viêm, Bình chọn U, Chi ch
 - Chỉ xuất ảnh có nhãn và còn thuộc dataset. Ảnh đang xóa và bản gán mồ côi không nằm trong file.
 - File UTF-8 có BOM để Excel đọc tiếng Việt; dấu phẩy, dấu nháy và xuống dòng được escape theo CSV. Nội dung có thể bị Excel hiểu là công thức được thêm dấu nháy đơn để giữ dạng văn bản.
 
-CSV theo từng người dùng và xuất dữ liệu Segmentation giữ định dạng riêng hiện có.
+Tại menu thả xuống **Xuất dữ liệu CSV**, có thể chọn thêm **CSV tương thích 1.07** (`GET /api/export/:projectId?format=legacy`) với cấu trúc cột cũ `image, label, <username>...` (dùng chung toàn bộ quy tắc lọc dữ liệu, khử trùng bản ghi mới nhất, UTF-8 BOM và chống Formula Injection).
+
+CSV theo từng người dùng (`GET /api/export/user/:userId`) giữ định dạng 3 cột `image, label, <username>` và áp dụng cùng quy tắc lọc dữ liệu hợp lệ như Dashboard, thống kê cá nhân và CSV dự án. Xuất dữ liệu Segmentation giữ định dạng riêng hiện có.

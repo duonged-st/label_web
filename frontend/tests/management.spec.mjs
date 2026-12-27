@@ -227,3 +227,65 @@ test('Changing the signed-in admin password returns to login without resetting t
   expect(await page.evaluate(() => ['token', 'user', 'userRole'].every(k => !localStorage.getItem(k)))).toBe(true);
   await expect(page.getByLabel('Giao diện', { exact: true })).toHaveValue('dark');
 });
+
+test('Statistics CSV dropdown exports default stats format and legacy 1.07 format', async ({ page }) => {
+  await seedAdminAuth(page);
+  const requests = [];
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/statistics/dashboard') {
+      return route.fulfill({
+        json: {
+          totalLabeledImages: 2,
+          userStatistics: [
+            { userId: 'u1', userName: 'An', totalLabeled: 2, totalAssigned: 2, productivityPercent: 100 }
+          ],
+          projectStatistics: [
+            {
+              _id: 'p1',
+              name: 'ProjectAlpha',
+              totalImages: 2,
+              labeledImages: 2,
+              unlabeledImages: 0,
+              labelDistribution: [{ label: 'U', percentage: '100.0' }]
+            }
+          ]
+        }
+      });
+    }
+    if (url.pathname.startsWith('/api/export/')) {
+      requests.push(url.pathname + url.search);
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/csv; charset=utf-8',
+        body: '\uFEFF"image","label"\r\n"a.png","U"'
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/statistics');
+  const trigger = page.getByRole('button', { name: 'Xuất dữ liệu CSV' });
+  await expect(trigger).toBeVisible();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+  // Open and dismiss via Escape
+  await trigger.click();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  const menu = page.getByRole('group', { name: 'Định dạng xuất CSV dự án ProjectAlpha' });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+  // Select default stats CSV
+  await trigger.click();
+  await menu.getByRole('button', { name: /CSV thống kê \(mặc định\)/ }).click();
+  await expect.poll(() => requests).toEqual(['/api/export/p1']);
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+  // Select legacy 1.07 CSV
+  await trigger.click();
+  await menu.getByRole('button', { name: /CSV tương thích 1\.07/ }).click();
+  await expect.poll(() => requests).toEqual(['/api/export/p1', '/api/export/p1?format=legacy']);
+});

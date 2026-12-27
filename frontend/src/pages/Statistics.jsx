@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { downloadCsv } from '../utils/api';
 import Navigation from '../components/Navigation';
-import { Download, Loader2 } from 'lucide-react';
+import { ChevronDown, Download, Loader2 } from 'lucide-react';
 import { toast } from '../utils/toast';
 
 export default function Statistics() {
@@ -72,12 +72,16 @@ function ClassificationStatistics() {
     return () => controller.abort();
   }, []);
 
-  const handleExportCSV = async (projectId, projectName) => {
+  const handleExportCSV = async (projectId, projectName, format = 'stats') => {
     setExportingProjectId(projectId);
-    const toastId = toast.loading(`Đang xuất CSV dự án "${projectName}"...`);
+    const isLegacy = format === 'legacy';
+    const label = isLegacy ? 'CSV tương thích 1.07' : 'CSV thống kê';
+    const path = isLegacy ? `${projectId}?format=legacy` : projectId;
+    const filename = isLegacy ? `DuAn_${projectName}_1.07_Export.csv` : `DuAn_${projectName}_Export.csv`;
+    const toastId = toast.loading(`Đang xuất ${label} dự án "${projectName}"...`);
     try {
-      await downloadCsv(projectId, `DuAn_${projectName}_Export.csv`);
-      toast.update(toastId, { type: 'success', message: `Đã tải xuống CSV của dự án "${projectName}".` });
+      await downloadCsv(path, filename);
+      toast.update(toastId, { type: 'success', message: `Đã tải xuống ${label} của dự án "${projectName}".` });
     } catch (error) {
       console.error('Lỗi tải CSV:', error);
       toast.update(toastId, { type: 'error', message: error.message || 'Không thể tải file lúc này!' });
@@ -192,14 +196,11 @@ function ClassificationStatistics() {
                     )}
                   </div>
                   <div className="pt-4 border-t border-gray-100 flex justify-end">
-                    <button
-                      onClick={() => handleExportCSV(project._id, project.name)}
-                      disabled={exportingProjectId === project._id}
-                      className="flex items-center gap-2 px-4 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded text-sm font-medium transition-colors disabled:opacity-60"
-                    >
-                      {exportingProjectId === project._id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                      {exportingProjectId === project._id ? 'Đang xuất CSV...' : 'Xuất dữ liệu CSV'}
-                    </button>
+                    <ProjectCsvExportMenu
+                      projectName={project.name}
+                      exporting={exportingProjectId === project._id}
+                      onExport={(format) => handleExportCSV(project._id, project.name, format)}
+                    />
                   </div>
                 </div>
               ))
@@ -208,6 +209,81 @@ function ClassificationStatistics() {
           
         </div>
     </>
+  );
+}
+
+function ProjectCsvExportMenu({ projectName, exporting, onExport }) {
+  const [open, setOpen] = useState(false);
+  const container = useRef(null);
+  const trigger = useRef(null);
+  const panelId = useId();
+  const expanded = open && !exporting;
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onPointerDown = (event) => {
+      if (!container.current?.contains(event.target)) setOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [expanded]);
+
+  const choose = (format) => {
+    setOpen(false);
+    trigger.current?.focus();
+    onExport(format);
+  };
+
+  return (
+    <div
+      ref={container}
+      className="relative"
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !expanded) return;
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        disabled={exporting}
+        onClick={() => setOpen((value) => !value)}
+        className="flex items-center gap-2 px-4 py-2 bg-gray-800 hover:bg-gray-900 text-white rounded text-sm font-medium transition-colors disabled:opacity-60"
+      >
+        {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+        {exporting ? 'Đang xuất CSV...' : 'Xuất dữ liệu CSV'}
+        <ChevronDown className="w-4 h-4" />
+      </button>
+      <div
+        id={panelId}
+        hidden={!expanded}
+        role="group"
+        aria-label={`Định dạng xuất CSV dự án ${projectName}`}
+        className="absolute right-0 bottom-full z-30 mb-1 w-72 rounded border border-gray-200 bg-white p-1 shadow-lg"
+      >
+        <button
+          type="button"
+          className="block w-full rounded px-3 py-2 text-left text-sm text-gray-800 hover:bg-blue-50 focus-visible:bg-blue-50"
+          onClick={() => choose('stats')}
+        >
+          <span className="block font-medium">CSV thống kê (mặc định)</span>
+          <span className="block text-xs text-gray-500">Kèm image_id, số người gán và % đồng thuận</span>
+        </button>
+        <button
+          type="button"
+          className="block w-full rounded px-3 py-2 text-left text-sm text-gray-800 hover:bg-blue-50 focus-visible:bg-blue-50"
+          onClick={() => choose('legacy')}
+        >
+          <span className="block font-medium">CSV tương thích 1.07</span>
+          <span className="block text-xs text-gray-500">Cấu trúc cột: image, label, &lt;username&gt;...</span>
+        </button>
+      </div>
+    </div>
   );
 }
 

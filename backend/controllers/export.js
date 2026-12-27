@@ -3,8 +3,7 @@ const mongoose = require('mongoose');
 const Evaluation = require('../models/Evaluation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
-const { getImageDisplayName } = require('../utils/imageFile');
-const { classificationCsv, serializeCsv } = require('../utils/classificationCsv');
+const { classificationCsv, userClassificationCsv } = require('../utils/classificationCsv');
 const { formatSafeError } = require('../utils/safeLog');
 const router = express.Router();
 
@@ -14,9 +13,15 @@ router.get('/export/:projectId', verifyAdmin, async (req, res) => {
     if (!mongoose.isValidObjectId(projectId)) {
       return res.status(400).json({ message: 'Mã dự án không hợp lệ!' });
     }
+    const rawFormat = req.query.format == null || req.query.format === ''
+      ? 'stats'
+      : String(req.query.format).trim().toLowerCase();
+    if (rawFormat !== 'stats' && rawFormat !== 'legacy') {
+      return res.status(400).json({ message: 'Định dạng CSV không hợp lệ! Chỉ hỗ trợ "stats" hoặc "legacy".' });
+    }
     const data = await Evaluation.find({ projectId })
-      .populate({ path: 'imageId', select: 'filename storageKey path deletionPending', match: { projectId, deletionPending: { $ne: true } } })
-      .select('imageId userId finalLabels evaluatedAt').lean();
+      .populate({ path: 'imageId', select: 'filename storageKey path projectId deletionPending', match: { projectId, deletionPending: { $ne: true } } })
+      .select('imageId userId projectId finalLabels evaluatedAt').lean();
 
     if (!data || data.length === 0) {
       return res.status(404).json({ message: 'Bộ dữ liệu này chưa có ảnh nào được gán nhãn!' });
@@ -25,13 +30,14 @@ router.get('/export/:projectId', verifyAdmin, async (req, res) => {
     const userIds = [...new Set(data.filter((item) => item.imageId && item.userId).map((item) => String(item.userId)))];
     const users = await User.find({ _id: { $in: userIds } }).select('_id username').lean();
     const usernames = new Map(users.map((user) => [String(user._id), user.username]));
-    const { rows, csv } = classificationCsv(data, usernames);
+    const { rows, csv } = classificationCsv(data, usernames, { format: rawFormat, projectId });
     if (rows.length === 0) {
       return res.status(404).json({ message: 'Không có dữ liệu ảnh hợp lệ để xuất file!' });
     }
 
     const safeProjectId = String(projectId).replace(/[^a-zA-Z0-9_-]/g, '_');
-    res.setHeader('Content-disposition', `attachment; filename=dataset_${safeProjectId}.csv`);
+    const suffix = rawFormat === 'legacy' ? '_legacy' : '';
+    res.setHeader('Content-disposition', `attachment; filename=dataset_${safeProjectId}${suffix}.csv`);
     res.setHeader('Content-type', 'text/csv; charset=utf-8');
     res.status(200).send(csv);
   } catch (error) {
@@ -46,72 +52,31 @@ router.get('/export/user/:userId', verifyAdmin, async (req, res) => {
     if (!mongoose.isValidObjectId(userId)) {
       return res.status(400).json({ message: 'Mã người dùng không hợp lệ!' });
     }
-    const user = await User.findById(userId).select('username');
+    const user = await User.findById(userId).select('username').lean();
 
     if (!user) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng!' });
     }
 
     const evaluations = await Evaluation.find({ userId })
-      .populate('imageId', 'filename storageKey path')
-      .populate('userId', 'username')
-      .select('finalLabels evaluatedAt')
-      .sort({ evaluatedAt: -1 });
+      .populate({ path: 'imageId', select: 'filename storageKey path projectId deletionPending', match: { deletionPending: { $ne: true } } })
+      .populate({ path: 'projectId', select: '_id' })
+      .select('imageId userId projectId finalLabels evaluatedAt')
+      .lean();
 
     if (!evaluations || evaluations.length === 0) {
       return res.status(404).json({ message: 'Người dùng này chưa có dữ liệu gán nhãn để xuất!' });
     }
 
-    const annotators = [user.username || 'unknown'];
-    const imageLabelRowsMap = new Map();
-
-    evaluations.forEach((item) => {
-      if (!item.imageId) return;
-
-      const imageId = String(item.imageId._id || item.imageId);
-      const imageName = getImageDisplayName(item.imageId);
-      const annotator = item.userId && item.userId.username;
-      const labels = Array.isArray(item.finalLabels) ? item.finalLabels : [];
-      const uniqueLabels = Array.from(new Set(labels.map((label) => String(label).trim()).filter(Boolean)));
-
-      uniqueLabels.forEach((label) => {
-        const rowKey = `${imageId}::${label}`;
-
-        if (!imageLabelRowsMap.has(rowKey)) {
-          imageLabelRowsMap.set(rowKey, {
-            image: imageName,
-            label,
-            byAnnotator: {}
-          });
-        }
-
-        if (annotator) {
-          imageLabelRowsMap.get(rowKey).byAnnotator[annotator] = 'x';
-        }
-      });
-    });
-
-    const imageLabelRows = Array.from(imageLabelRowsMap.values()).sort((a, b) => {
-      const imageCompare = a.image.localeCompare(b.image, 'vi', { sensitivity: 'base' });
-      if (imageCompare !== 0) return imageCompare;
-      return a.label.localeCompare(b.label, 'vi', { sensitivity: 'base' });
-    });
-
-    if (imageLabelRows.length === 0) {
+    const { rows, csv } = userClassificationCsv(evaluations, user.username, { requireValidProject: true });
+    if (rows.length === 0) {
       return res.status(404).json({ message: 'Không có dữ liệu ảnh hợp lệ để xuất file!' });
     }
-
-    const header = ['image', 'label', ...annotators];
-    const rows = imageLabelRows.map((row) => [
-      row.image,
-      row.label,
-      ...annotators.map((annotator) => row.byAnnotator[annotator] || '')
-    ]);
 
     const safeUsername = String(user.username || 'user').replace(/[^a-zA-Z0-9_-]/g, '_');
     res.setHeader('Content-disposition', `attachment; filename=user_${safeUsername}_labels.csv`);
     res.setHeader('Content-type', 'text/csv; charset=utf-8');
-    res.status(200).send(serializeCsv(header, rows));
+    res.status(200).send(csv);
   } catch (error) {
     console.error('Lỗi khi xuất CSV theo user:', formatSafeError(error));
     res.status(500).json({ message: 'Lỗi server khi xuất file CSV theo người dùng' });

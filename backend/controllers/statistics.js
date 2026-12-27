@@ -5,7 +5,7 @@ const Project = require('../models/Project');
 const Segmentation = require('../models/Segmentation');
 const User = require('../models/User');
 const { verifyAdmin } = require('../middleware/authmiddleware');
-const { getImageDisplayName } = require('../utils/imageFile');
+const { normalizeClassificationEvaluations } = require('../utils/classificationCsv');
 const { reviewFor } = require('../utils/segmentationReview');
 const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../utils/segmentationState');
 const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
@@ -64,40 +64,16 @@ router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
 
 router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
-    const totalEvaluated = (await Evaluation.distinct('imageId')).length;
-    const userStats = await Evaluation.aggregate([
-      {
-        $group: {
-          _id: '$userId',
-          totalLabeled: { $sum: 1 }
-        }
-      },
-      {
-        $lookup: {
-          from: 'users',
-          localField: '_id',
-          foreignField: '_id',
-          as: 'userInfo'
-        }
-      },
-      { $unwind: '$userInfo' },
-      {
-        $project: {
-          _id: 0,
-          userId: { $toString: '$_id' },
-          userName: '$userInfo.username',
-          totalLabeled: 1
-        }
-      },
-      { $sort: { totalLabeled: -1 } }
-    ]);
-
-    const projects = await Project.find().select('_id name splitRatios splitPercent imagesPerPart').sort({ createdAt: -1 });
+    const projects = await Project.find().select('_id name splitRatios splitPercent imagesPerPart').sort({ createdAt: -1 }).lean();
     const projectIds = projects.map((project) => project._id);
+    const validProjectIds = new Set(projectIds.map(String));
     const images = projectIds.length > 0
-      ? await Image.find({ projectId: { $in: projectIds } }).select('_id projectId partId uploadDate createdAt')
+      ? await Image.find({ projectId: { $in: projectIds }, deletionPending: { $ne: true } })
+        .select('_id filename projectId partId uploadDate createdAt deletionPending')
+        .lean()
       : [];
 
+    const imagesById = new Map(images.map((imageDoc) => [String(imageDoc._id), imageDoc]));
     const imagesByProject = images.reduce((accumulator, imageDoc) => {
       const projectId = String(imageDoc.projectId);
       if (!accumulator.has(projectId)) {
@@ -125,7 +101,8 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       });
     });
 
-    const users = await User.find().select('_id username role allowedProjects projectPermissions');
+    const users = await User.find().select('_id username role allowedProjects projectPermissions').lean();
+    const usersById = new Map(users.map((user) => [String(user._id), user]));
     const assignedCountsByUserId = new Map();
 
     users.forEach((user) => {
@@ -149,15 +126,41 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       assignedCountsByUserId.set(String(user._id), totalAssigned);
     });
 
-    const enrichedUserStats = userStats
-      .map((user) => {
-        const totalAssigned = assignedCountsByUserId.get(String(user.userId)) || 0;
+    const rawEvaluations = projectIds.length > 0
+      ? await Evaluation.find({ projectId: { $in: projectIds } })
+        .select('imageId userId projectId finalLabels evaluatedAt')
+        .lean()
+      : [];
+    const attachedEvaluations = rawEvaluations.map((ev) => ({
+      ...ev,
+      imageId: imagesById.get(String(ev.imageId)) || null
+    }));
+    const normalized = normalizeClassificationEvaluations(attachedEvaluations, { validProjectIds });
+
+    const totalEvaluated = new Set(normalized.map((entry) => entry.imageId)).size;
+    const userLabeledImages = new Map();
+    const entriesByProject = new Map();
+    for (const entry of normalized) {
+      if (!userLabeledImages.has(entry.userId)) userLabeledImages.set(entry.userId, new Set());
+      userLabeledImages.get(entry.userId).add(entry.imageId);
+      if (!entriesByProject.has(entry.projectId)) entriesByProject.set(entry.projectId, []);
+      entriesByProject.get(entry.projectId).push(entry);
+    }
+
+    const enrichedUserStats = Array.from(userLabeledImages.entries())
+      .filter(([userId]) => usersById.has(userId))
+      .map(([userId, imageIds]) => {
+        const user = usersById.get(userId);
+        const totalLabeled = imageIds.size;
+        const totalAssigned = assignedCountsByUserId.get(userId) || 0;
         const productivityPercent = totalAssigned > 0
-          ? Number(((Number(user.totalLabeled) / totalAssigned) * 100).toFixed(1))
+          ? Number(((totalLabeled / totalAssigned) * 100).toFixed(1))
           : 0;
 
         return {
-          ...user,
+          userId,
+          userName: user.username,
+          totalLabeled,
           totalAssigned,
           productivityPercent
         };
@@ -169,34 +172,32 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
         return right.totalLabeled - left.totalLabeled;
       });
 
-    const projectStats = await Promise.all(projects.map(async (p) => {
-      const totalImages = await Image.countDocuments({ projectId: p._id });
-      const labeledImageIds = await Evaluation.distinct('imageId', { projectId: p._id });
-      const labeledImages = labeledImageIds.length;
-      const evals = await Evaluation.find({ projectId: p._id });
+    const projectStats = projects.map((p) => {
+      const projectId = String(p._id);
+      const totalImages = (imagesByProject.get(projectId) || []).length;
+      const projectEntries = entriesByProject.get(projectId) || [];
+      const labeledImages = new Set(projectEntries.map((entry) => entry.imageId)).size;
       const labelCounts = {};
       let totalLabels = 0;
-      evals.forEach((ev) => {
-        if (ev.finalLabels && Array.isArray(ev.finalLabels)) {
-          ev.finalLabels.forEach((label) => {
-            labelCounts[label] = (labelCounts[label] || 0) + 1;
-            totalLabels++;
-          });
-        }
+      projectEntries.forEach((entry) => {
+        entry.labels.forEach((label) => {
+          labelCounts[label] = (labelCounts[label] || 0) + 1;
+          totalLabels++;
+        });
       });
       const labelDistribution = Object.entries(labelCounts).map(([label, count]) => ({
         label,
         percentage: totalLabels > 0 ? ((count / totalLabels) * 100).toFixed(1) : 0
-      })).sort((a, b) => b.percentage - a.percentage);
+      })).sort((a, b) => Number(b.percentage) - Number(a.percentage) || (labelCounts[b.label] - labelCounts[a.label]) || a.label.localeCompare(b.label, 'vi', { sensitivity: 'base' }));
       return {
         _id: p._id,
         name: p.name,
         totalImages,
         labeledImages,
-        unlabeledImages: totalImages - labeledImages,
+        unlabeledImages: Math.max(0, totalImages - labeledImages),
         labelDistribution
       };
-    }));
+    });
     res.status(200).json({
       totalLabeledImages: totalEvaluated,
       userStatistics: enrichedUserStats,
@@ -212,23 +213,27 @@ router.get('/statistics/user/:userId', verifyAdmin, async (req, res) => {
   try {
     const { userId } = req.params;
 
-    const user = await User.findById(userId).select('username');
+    const user = await User.findById(userId).select('username').lean();
     if (!user) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng.' });
     }
 
     const evaluations = await Evaluation.find({ userId })
-      .populate('imageId', 'filename storageKey path projectId uploadDate createdAt')
-      .populate('projectId', 'name')
-      .sort({ evaluatedAt: -1 });
+      .populate({ path: 'imageId', select: 'filename storageKey path projectId uploadDate createdAt deletionPending', match: { deletionPending: { $ne: true } } })
+      .populate({ path: 'projectId', select: '_id name' })
+      .select('imageId userId projectId finalLabels evaluatedAt')
+      .lean();
 
-    const enrichedEvaluations = evaluations.map((ev) => ({
-      imageId: ev.imageId?._id || null,
-      filename: getImageDisplayName(ev.imageId),
-      path: ev.imageId?._id ? `/api/images/${ev.imageId._id}/file` : '',
-      projectName: ev.projectId?.name || 'Unknown Project',
-      finalLabels: ev.finalLabels || [],
-      evaluatedAt: ev.evaluatedAt
+    const normalized = normalizeClassificationEvaluations(evaluations, { requireValidProject: true })
+      .sort((a, b) => (b.time - a.time) || b.recordId.localeCompare(a.recordId));
+
+    const enrichedEvaluations = normalized.map((entry) => ({
+      imageId: entry.image._id,
+      filename: entry.imageName,
+      path: `/api/images/${entry.image._id}/file`,
+      projectName: entry.projectName || 'Unknown Project',
+      finalLabels: entry.labels,
+      evaluatedAt: entry.evaluatedAt
     }));
 
     res.status(200).json({
