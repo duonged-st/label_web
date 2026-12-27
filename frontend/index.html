@@ -1,7 +1,18 @@
 <!doctype html>
-<html lang="en">
+<html lang="vi">
   <head>
     <meta charset="UTF-8" />
+    <!-- Apply the saved palette before styles and React load. -->
+    <script>
+      try {
+        const mode = localStorage.getItem('labelweb:theme');
+        if (mode === 'dark' || mode === 'system') {
+          document.documentElement.dataset.theme = mode;
+          document.documentElement.classList.toggle('dark',
+            mode === 'dark' || matchMedia('(prefers-color-scheme: dark)').matches);
+        }
+      } catch { /* Light by default, including when storage is unavailable. */ }
+    </script>
     <link rel="icon" type="image/svg+xml" href="/logo-icon-transparent.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Web gán nhãn dữ liệu</title>

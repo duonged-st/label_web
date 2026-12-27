@@ -1,3 +1,4 @@
+import ThemePicker from './ThemePicker';
 import { Link, matchPath, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutDashboard, Images, Users, Tag, LogOut, BarChart3, Menu, X, Tags, Folders, BrainCircuit, ScanSearch, ClipboardList, Upload, History, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -152,6 +153,7 @@ export default function Navigation({ compact: initiallyCompact = false }) {
           })}
         </nav>
 
+        <div className="p-2"><ThemePicker compact={compact} /></div>
         <div className={`p-4 border-t border-gray-200 bg-gray-50 ${compact ? 'lg:p-2' : ''}`}>
           <div className={`flex items-center justify-between gap-2 ${compact ? 'lg:flex-col' : ''}`}>
             <div className="flex items-center gap-3 overflow-hidden">

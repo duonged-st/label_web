@@ -58,6 +58,8 @@ test('Classification saves the selected label without calling Segmentation', asy
   await page.goto('/labeling?project=demo');
   await expect(page.locator('#tab-classification')).toHaveAttribute('aria-selected', 'true');
   await page.getByText('A1', { exact: true }).first().click();
+  await page.getByLabel('Giao diện', { exact: true }).selectOption('dark');
+  await expect(page.locator('#main-sidebar')).toHaveCSS('background-color', 'rgb(17, 24, 39)');
   const save = page.waitForRequest(req => req.url().endsWith('/api/evaluate') && req.method() === 'POST');
   await page.getByRole('button', { name: 'Lưu & ảnh tiếp' }).click();
   expect((await save).postDataJSON()).toEqual({ projectId: 'demo', imageId: 'scan', finalLabels: ['A1'] });
@@ -174,6 +176,24 @@ test('MedSAM precompute shows non-blocking status and cancels when switching too
   expect(errors).toEqual([]);
 });
 
+// The viewport can start at a fractional CSS pixel. Compare canvas layers
+// directly so a screenshot doesn't include a sliver of the surrounding toolbar.
+async function captureLayers(viewport) {
+  const layers = viewport.locator('canvas');
+  await expect(layers.nth(1)).toBeVisible();
+  const bounds = await viewport.boundingBox();
+  const read = () => layers.evaluateAll(nodes => nodes.map(node => node.toDataURL()));
+  const before = await read();
+  return async () => {
+    expect(await viewport.boundingBox()).toEqual(bounds);
+    const after = await read();
+    expect(after).toHaveLength(before.length);
+    before.forEach((pixels, index) => {
+      expect(after[index] === pixels, 'Canvas layer ' + index + ' changed').toBe(true);
+    });
+  };
+}
+
 test('Segmentation keeps the exact brush stroke across a failed save and reload', async ({ page }) => {
   const { errors } = await mockApp(page);
   const attempts = [];
@@ -194,7 +214,20 @@ test('Segmentation keeps the exact brush stroke across a failed save and reload'
   const editor = page.locator('#panel-segmentation');
   await editor.getByRole('button', { name: /^A1/ }).click();
   await editor.getByRole('button', { name: /Brush \(B\)/ }).click();
-  await editor.getByTestId('segmentation-viewport').click();
+  const viewport = editor.getByTestId('segmentation-viewport');
+  await viewport.click();
+  const undo = editor.getByRole('button', { name: 'Hoàn tác' });
+  await expect(undo).toBeEnabled();
+  await editor.getByRole('button', { name: 'Phóng to' }).click();
+  const zoom = editor.getByRole('button', { name: 'Phóng to' }).locator('..').getByText(/^\d+%$/);
+  await expect(zoom).toBeVisible();
+  const expectSameLayers = await captureLayers(viewport);
+  const percent = await zoom.textContent();
+  await page.getByLabel('Giao diện', { exact: true }).selectOption('dark');
+  await expect(zoom).toHaveText(percent);
+  await expectSameLayers();
+  await undo.click();
+  await editor.getByRole('button', { name: 'Khôi phục' }).click();
   const save = editor.getByRole('button', { name: 'Lưu', exact: true });
   await save.click();
   await expect(editor.locator('footer')).toContainText('Cần xử lý lỗi');
@@ -471,5 +504,24 @@ test('Opening 2/3-agree image below threshold stays Chờ duyệt, reviewer keep
   await expect(list.getByText('Đang gán (0/3)')).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Đang gán \(1\)/ })).toBeVisible();
   await expect(filterGroup.getByRole('button', { name: /Chưa gán \(0\)/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('Review follows the sidebar theme and keeps the same overlay and disagreement counts', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const errors = await openReview(page);
+  const viewport = page.getByTestId('review-viewport');
+  const toolbar = page.getByTitle('Thu nhỏ', { exact: true }).locator('../..');
+  const sidebar = page.locator('#main-sidebar');
+  for (const surface of [toolbar, sidebar]) {
+    await expect(surface).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  }
+  const expectSameLayers = await captureLayers(viewport);
+  await sidebar.getByLabel('Giao diện', { exact: true }).selectOption('dark');
+  for (const surface of [toolbar, sidebar]) {
+    await expect(surface).toHaveCSS('background-color', 'rgb(17, 24, 39)');
+  }
+  await expect(page.getByText('2 vùng bất đồng', { exact: true })).toBeVisible();
+  await expectSameLayers();
   expect(errors).toEqual([]);
 });

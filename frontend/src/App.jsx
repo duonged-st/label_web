@@ -1,3 +1,4 @@
+import { useTheme } from './utils/theme';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import AuthPage from './pages/AuthPage';
 import Dashboard from './pages/Dashboard';
@@ -17,12 +18,17 @@ import { lazy, Suspense } from 'react';
 import { ActivityMonitor } from './components/ActivityMonitor';
 const ActivityPage = lazy(() => import('./pages/ActivityPage'));
 const Workspace = lazy(() => import('./pages/Workspace'));
+function ThemeToaster() {
+  const theme = useTheme(state => state.resolved);
+  return <Toaster theme={theme} position="top-right" richColors closeButton visibleToasts={5} />;
+}
+
 function App() {
   return (
     <Router>
       <PageTitle />
       <ActivityMonitor />
-      <Toaster position="top-right" richColors closeButton visibleToasts={5} />
+      <ThemeToaster />
       <Routes>
         {/* Mặc định vào web là hiện trang Login */}
         <Route path="/" element={<Navigate to="/login" />} />

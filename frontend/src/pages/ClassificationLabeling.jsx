@@ -599,7 +599,7 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
 
             {/* Image viewer */}
             <div className="bg-white border border-gray-200 rounded-lg p-6 mb-5 shadow-sm flex flex-col items-center">
-              <div className="relative w-full h-[50vh] flex justify-center items-center bg-gray-100 rounded border border-gray-200 overflow-hidden">
+              <div className="relative w-full h-[50vh] flex justify-center items-center bg-gray-900 rounded border border-gray-200 overflow-hidden">
                 <AuthImage
                   imageId={currentImage._id}
                   enabled={active}

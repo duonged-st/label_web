@@ -16,6 +16,6 @@ export function getLabelStyleByPosition(position, total) {
   return {
     backgroundColor: `rgba(37, 99, 235, ${fillOpacity.toFixed(3)})`,
     borderColor: `rgba(37, 99, 235, ${borderOpacity.toFixed(3)})`,
-    color: '#1d4ed8'
+    color: 'rgb(var(--ui-ink-blue-700, 29 78 216))'
   };
 }

@@ -1,3 +1,4 @@
+import ThemePicker from '../components/ThemePicker';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
@@ -8,8 +9,8 @@ function Field({ name, label, autoComplete }) {
   return (
     <label className="relative block">
       <input name={name} type={name === 'username' ? 'text' : 'password'} autoComplete={autoComplete}
-        placeholder=" " className="peer h-14 w-full rounded border border-black/[.23] px-[13px] tracking-[.15px] outline-none hover:border-black/85 focus:border-[#1976d2] focus:ring-1 focus:ring-inset focus:ring-[#1976d2]" />
-      <span className="pointer-events-none absolute left-[10px] top-0 -translate-y-1/2 bg-white px-1 text-xs tracking-[.15px] text-black/60 transition-all peer-placeholder-shown:top-1/2 peer-placeholder-shown:text-base peer-focus:top-0 peer-focus:text-xs peer-focus:text-[#1976d2]">
+        placeholder=" " className="peer h-14 w-full rounded border border-black/[.23] dark:border-gray-600 px-[13px] tracking-[.15px] outline-none hover:border-black/85 dark:hover:border-gray-400 focus:border-[#1976d2] focus:ring-1 focus:ring-inset focus:ring-[#1976d2]" />
+      <span className="pointer-events-none absolute left-[10px] top-0 -translate-y-1/2 bg-white px-1 text-xs tracking-[.15px] text-black/60 dark:text-gray-400 transition-all peer-placeholder-shown:top-1/2 peer-placeholder-shown:text-base peer-focus:top-0 peer-focus:text-xs peer-focus:text-[#1976d2] dark:peer-focus:text-blue-400">
         {label}
       </span>
     </label>
@@ -71,9 +72,10 @@ export default function AuthPage({ register = false }) {
   const button = register ? 'Đăng Ký Ngay' : 'Đăng Nhập';
   const progress = register ? 'Đang tạo tài khoản...' : 'Đang đăng nhập...';
   return (
-    <main className="flex min-h-screen items-center justify-center bg-[#f0f2f5] text-black/[.87]" style={{ fontFamily: 'Roboto, Helvetica, Arial, sans-serif' }}>
+    <main className="flex min-h-screen items-center justify-center bg-[#f0f2f5] text-black/[.87] dark:bg-gray-950 dark:text-gray-100 py-16" style={{ fontFamily: 'Roboto, Helvetica, Arial, sans-serif' }}>
+      <div className="absolute top-4 right-4 rounded-md shadow-sm"><ThemePicker /></div>
       <div className={`animate-scale-in max-w-full rounded bg-white p-8 shadow-[0_3px_3px_-2px_#0003,0_3px_4px_#00000024,0_1px_8px_#0000001f] ${register ? 'w-[350px]' : 'w-80'}`}>
-        <h1 className={`mb-6 text-center text-2xl ${register ? 'font-bold text-[#1976d2]' : ''}`}>
+        <h1 className={`mb-6 text-center text-2xl ${register ? 'font-bold text-[#1976d2] dark:text-blue-400' : ''}`}>
           {register ? 'Tạo Tài Khoản' : 'Đăng Nhập'}
         </h1>
         <form onSubmit={submit}>
@@ -89,7 +91,7 @@ export default function AuthPage({ register = false }) {
         </form>
         <p className="mt-4 text-center text-sm tracking-[.15px]">
           {register ? 'Đã có tài khoản? ' : 'Chưa có tài khoản? '}
-          <Link to={register ? '/login' : '/register'} className="font-bold text-[#1976d2] hover:underline">
+          <Link to={register ? '/login' : '/register'} className="font-bold text-[#1976d2] dark:text-blue-400 hover:underline">
             {register ? 'Đăng nhập tại đây' : 'Đăng ký ngay'}
           </Link>
         </p>

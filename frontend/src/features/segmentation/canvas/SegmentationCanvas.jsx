@@ -367,7 +367,7 @@ const SegmentationCanvas = forwardRef(function SegmentationCanvas({
     <button onClick={clearDraft} title="Hủy nét đang vẽ" className="p-2"><X size={16}/></button>
   </>;
 
-  return <main className={display ? 'min-w-0 min-h-0 flex flex-1 flex-col bg-[#17191e]' : 'min-w-0 min-h-0 flex flex-col bg-gray-100 border-r border-gray-200'}>
+  return <main className={display ? 'min-w-0 min-h-0 flex flex-1 flex-col bg-[#17191e]' : 'min-w-0 min-h-0 flex flex-col bg-[#17191e] border-r border-gray-200'}>
     <div className={display
       ? 'flex shrink-0 items-center overflow-x-auto bg-white border-b border-gray-200 px-1.5 py-1 gap-0.5'
       : 'flex flex-wrap gap-1 bg-white border-b border-gray-200 p-2'}>
