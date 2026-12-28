@@ -4,6 +4,100 @@ import ChangePasswordDialog from '../components/ChangePasswordDialog';
 import { KeyRound, Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
 import { toast } from '../utils/toast';
 
+const normalizeProjectId = (value) => {
+  const raw = value && typeof value === 'object' && value._id !== undefined ? value._id : value;
+  const text = String(raw || '').trim();
+  return /^[a-f0-9]{24}$/i.test(text) ? text.toLowerCase() : text;
+};
+
+const isSinglePartProject = (project) => {
+  if (!project || project.splitPending) return false;
+  const imagesPerPart = Number(project.imagesPerPart);
+  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
+  const ratios = Array.isArray(project.splitRatios)
+    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
+    : [];
+  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
+  const effectiveRatios = ratios.length > 0 && ratioSum === 100
+    ? ratios
+    : (Number(project.splitPercent || 100) >= 100 ? [100] : [Number(project.splitPercent), 100 - Number(project.splitPercent)]);
+  return effectiveRatios.length === 1 && effectiveRatios[0] === 100 && Number(project.partSequence || 0) <= 1;
+};
+
+const getProjectPartIds = (project) => {
+  const partCounts = project?.partCounts;
+  if (partCounts && typeof partCounts === 'object') {
+    const validKeys = Object.keys(partCounts)
+      .filter((key) => key && key !== 'null' && key !== 'undefined')
+      .sort((a, b) => Number(a) - Number(b));
+    if (validKeys.length > 0) return validKeys;
+  }
+
+  const imagesPerPart = Number(project?.imagesPerPart);
+  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) {
+    const count = Math.max(1, Number(project?.partSequence || 1));
+    return Array.from({ length: count }, (_, idx) => String(idx + 1));
+  }
+
+  const ratios = Array.isArray(project?.splitRatios)
+    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
+    : [];
+  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
+  const effectiveRatios = ratios.length > 0 && ratioSum === 100
+    ? ratios
+    : (Number(project?.splitPercent || 100) >= 100 ? [100] : [Number(project?.splitPercent), 100 - Number(project?.splitPercent)]);
+  return effectiveRatios.length <= 1
+    ? ['1']
+    : Array.from({ length: effectiveRatios.length }, (_, idx) => String(idx + 1));
+};
+
+const getUserValidPartsByProject = (user, projects = []) => {
+  const projectMap = new Map(projects.map((project) => [normalizeProjectId(project), project]));
+  const permissionMap = new Map(
+    (Array.isArray(user?.projectPermissions) ? user.projectPermissions : [])
+      .map((entry) => [
+        normalizeProjectId(entry?.projectId),
+        Array.isArray(entry?.partIds) ? entry.partIds.map((partId) => String(partId ?? '').trim()).filter(Boolean) : []
+      ])
+      .filter(([id]) => Boolean(id))
+  );
+
+  const allowedIds = Array.from(new Set(
+    (Array.isArray(user?.allowedProjects) ? user.allowedProjects : [])
+      .map(normalizeProjectId)
+      .filter(Boolean)
+  ));
+
+  const result = {};
+  for (const projectId of allowedIds) {
+    const project = projectMap.get(projectId);
+    if (permissionMap.has(projectId)) {
+      const partIds = Array.from(new Set(permissionMap.get(projectId)));
+      if (partIds.length === 0) continue;
+      const partCounts = project?.partCounts;
+      const validPartIds = partCounts && typeof partCounts === 'object' && Object.keys(partCounts).length > 0
+        ? partIds.filter((partId) => Object.prototype.hasOwnProperty.call(partCounts, partId))
+        : partIds;
+      if (validPartIds.length > 0) {
+        result[projectId] = validPartIds.sort((a, b) => Number(a) - Number(b));
+      }
+      continue;
+    }
+    if (project && isSinglePartProject(project)) {
+      result[projectId] = ['1'];
+    }
+  }
+  return result;
+};
+
+const getEffectiveUserProjectIds = (user, projects = []) => (
+  Object.keys(getUserValidPartsByProject(user, projects))
+);
+
+const sortPartIds = (partIds = []) => (
+  Array.from(new Set(partIds.map(String))).sort((a, b) => Number(a) - Number(b))
+);
+
 export default function UserManagement() {
   const [users, setUsers] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -18,6 +112,12 @@ export default function UserManagement() {
   const [formEmail, setFormEmail] = useState('');
   const [formRole, setFormRole] = useState('user');
   const [formDatasets, setFormDatasets] = useState([]);
+  const [initialDatasets, setInitialDatasets] = useState([]);
+  const [confirmedProjectIds, setConfirmedProjectIds] = useState([]);
+  const [selectedPartsByProject, setSelectedPartsByProject] = useState({});
+  const [initialPartsByProject, setInitialPartsByProject] = useState({});
+  const [confirmAllPartsByProject, setConfirmAllPartsByProject] = useState({});
+  const [partSelectionError, setPartSelectionError] = useState('');
   const [passwordUser, setPasswordUser] = useState(null);
   const [deletingUserId, setDeletingUserId] = useState(null);
 
@@ -56,28 +156,103 @@ export default function UserManagement() {
     setFormEmail('');
     setFormRole('user');
     setFormDatasets([]);
+    setInitialDatasets([]);
+    setConfirmedProjectIds([]);
+    setSelectedPartsByProject({});
+    setInitialPartsByProject({});
+    setConfirmAllPartsByProject({});
+    setPartSelectionError('');
     setShowModal(true);
   };
 
   const handleOpenEditModal = (user) => {
+    const validPartsMap = getUserValidPartsByProject(user, projects);
+    const effectiveIds = Object.keys(validPartsMap);
     setIsAddingNew(false);
     setEditingUser(user);
     setFormUsername(user.username || '');
     setFormEmail(user.email || '');
     setFormRole(String(user.role || 'user').toLowerCase());
-    setFormDatasets((user.allowedProjects || []).map((project) => String(project?._id || project)).filter(Boolean));
+    setFormDatasets(effectiveIds);
+    setInitialDatasets(effectiveIds);
+    setConfirmedProjectIds([]);
+    setSelectedPartsByProject(validPartsMap);
+    setInitialPartsByProject(validPartsMap);
+    setConfirmAllPartsByProject({});
+    setPartSelectionError('');
     setShowModal(true);
   };
 
   const handleCloseModal = () => {
     setFormPassword('');
+    setConfirmedProjectIds([]);
+    setSelectedPartsByProject({});
+    setInitialPartsByProject({});
+    setConfirmAllPartsByProject({});
+    setPartSelectionError('');
     setShowModal(false);
   };
 
   const toggleDataset = (projectId) => {
-    setFormDatasets(prev =>
-      prev.includes(projectId) ? prev.filter(id => id !== projectId) : [...prev, projectId]
-    );
+    const normalizedId = normalizeProjectId(projectId);
+    setPartSelectionError('');
+    const isChecked = formDatasets.some((id) => normalizeProjectId(id) === normalizedId);
+    if (isChecked) {
+      setFormDatasets((prev) => prev.filter((id) => normalizeProjectId(id) !== normalizedId));
+      setConfirmedProjectIds((prev) => prev.filter((id) => normalizeProjectId(id) !== normalizedId));
+      setSelectedPartsByProject((prev) => {
+        const next = { ...prev };
+        delete next[normalizedId];
+        return next;
+      });
+      setConfirmAllPartsByProject((prev) => {
+        const next = { ...prev };
+        delete next[normalizedId];
+        return next;
+      });
+      return;
+    }
+
+    const project = projects.find((p) => normalizeProjectId(p._id) === normalizedId);
+    const projectParts = getProjectPartIds(project);
+    setFormDatasets((prev) => [...prev, normalizedId]);
+
+    if (projectParts.length > 1) {
+      // Do not auto-select any part on multi-part projects; Admin must choose explicitly.
+      setSelectedPartsByProject((prev) => ({ ...prev, [normalizedId]: [] }));
+      setConfirmAllPartsByProject((prev) => ({ ...prev, [normalizedId]: false }));
+      return;
+    }
+
+    if (!initialDatasets.includes(normalizedId)) {
+      setConfirmedProjectIds((prev) => (prev.includes(normalizedId) ? prev : [...prev, normalizedId]));
+    }
+  };
+
+  const toggleProjectPart = (projectId, partId) => {
+    const normalizedId = normalizeProjectId(projectId);
+    const normalizedPart = String(partId);
+    setPartSelectionError('');
+    setConfirmAllPartsByProject((prev) => ({ ...prev, [normalizedId]: false }));
+    setSelectedPartsByProject((prev) => {
+      const current = Array.isArray(prev[normalizedId]) ? prev[normalizedId] : [];
+      const next = current.includes(normalizedPart)
+        ? current.filter((p) => p !== normalizedPart)
+        : sortPartIds([...current, normalizedPart]);
+      return { ...prev, [normalizedId]: next };
+    });
+  };
+
+  const toggleConfirmAllParts = (projectId) => {
+    const normalizedId = normalizeProjectId(projectId);
+    setPartSelectionError('');
+    setConfirmAllPartsByProject((prev) => {
+      const nextChecked = !prev[normalizedId];
+      if (nextChecked) {
+        setSelectedPartsByProject((partsPrev) => ({ ...partsPrev, [normalizedId]: [] }));
+      }
+      return { ...prev, [normalizedId]: nextChecked };
+    });
   };
 
   const handleSave = async () => {
@@ -87,6 +262,38 @@ export default function UserManagement() {
       return;
     }
 
+    const explicitPermissions = [];
+    const confirmAllPartsProjectIds = [];
+    const projectMap = new Map(projects.map((p) => [normalizeProjectId(p._id), p]));
+
+    for (const pid of formDatasets) {
+      const project = projectMap.get(pid);
+      const projectParts = getProjectPartIds(project);
+      if (projectParts.length <= 1) continue;
+
+      if (confirmAllPartsByProject[pid]) {
+        confirmAllPartsProjectIds.push(pid);
+        continue;
+      }
+
+      const selectedParts = sortPartIds(selectedPartsByProject[pid] || []);
+      if (selectedParts.length === 0) {
+        const message = `Vui lòng chọn cụ thể phần được cấp hoặc xác nhận cấp toàn bộ cho dự án "${project?.name || pid}".`;
+        setPartSelectionError(message);
+        toast.warning(message);
+        return;
+      }
+
+      const initialParts = sortPartIds(initialPartsByProject[pid] || []);
+      const isNewOrChanged = isAddingNew
+        || !initialDatasets.includes(pid)
+        || selectedParts.join(',') !== initialParts.join(',');
+      if (isNewOrChanged) {
+        explicitPermissions.push({ projectId: pid, partIds: selectedParts });
+      }
+    }
+
+    setPartSelectionError('');
     setIsLoading(true);
 
     try {
@@ -99,16 +306,23 @@ export default function UserManagement() {
 
       toastId = toast.loading(isAddingNew ? 'Đang tạo tài khoản...' : 'Đang cập nhật người dùng...');
       if (isAddingNew) {
+        const payload = {
+          username: formUsername,
+          password: formPassword,
+          email: formEmail,
+          role: formRole,
+          allowedProjects: formDatasets
+        };
+        if (explicitPermissions.length > 0) {
+          payload.projectPermissions = explicitPermissions;
+        }
+        if (confirmAllPartsProjectIds.length > 0) {
+          payload.confirmAllPartsProjectIds = confirmAllPartsProjectIds;
+        }
         const response = await fetch('/api/users', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ 
-            username: formUsername, 
-            password: formPassword,
-            email: formEmail,
-            role: formRole,
-            allowedProjects: formDatasets
-          })
+          body: JSON.stringify(payload)
         });
 
         if (response.ok) {
@@ -121,10 +335,20 @@ export default function UserManagement() {
         }
 
       } else if (editingUser) {
+        const payload = { role: formRole, allowedProjects: formDatasets };
+        if (explicitPermissions.length > 0) {
+          payload.projectPermissions = explicitPermissions;
+        }
+        if (confirmedProjectIds.length > 0) {
+          payload.confirmedProjectIds = confirmedProjectIds;
+        }
+        if (confirmAllPartsProjectIds.length > 0) {
+          payload.confirmAllPartsProjectIds = confirmAllPartsProjectIds;
+        }
         const response = await fetch(`/api/users/${editingUser._id}`, {
           method: 'PUT',
           headers,
-          body: JSON.stringify({ role: formRole, allowedProjects: formDatasets })
+          body: JSON.stringify(payload)
         });
 
         if (response.ok) {
@@ -228,17 +452,23 @@ export default function UserManagement() {
                     </span>
                   </td>
                   <td className="px-4 py-3 text-sm text-gray-600">
-                    {user.allowedProjects && user.allowedProjects.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {user.allowedProjects.map(p => (
-                          <span key={p._id} className="bg-blue-50 text-blue-600 border border-blue-100 px-2 py-0.5 rounded text-xs">
-                            {p.name}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-gray-400 italic">Chưa được cấp quyền</span>
-                    )}
+                    {(() => {
+                      const effectiveIds = new Set(getEffectiveUserProjectIds(user, projects));
+                      const activeProjects = (user.allowedProjects || []).filter((p) =>
+                        effectiveIds.has(normalizeProjectId(p))
+                      );
+                      return activeProjects.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {activeProjects.map((p) => (
+                            <span key={p._id || p} className="bg-blue-50 text-blue-600 border border-blue-100 px-2 py-0.5 rounded text-xs">
+                              {p.name || p}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-gray-400 italic">Chưa được cấp quyền</span>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2 whitespace-nowrap">
@@ -334,21 +564,70 @@ export default function UserManagement() {
               {/* Datasets Checkbox */}
               <div>
                 <label className="block text-sm font-medium mb-2 text-gray-700">Dự án được phép thao tác</label>
-                <div className="bg-gray-50 border border-gray-200 rounded p-3 max-h-48 overflow-y-auto space-y-2">
+                {partSelectionError && (
+                  <p role="alert" className="mb-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {partSelectionError}
+                  </p>
+                )}
+                <div className="bg-gray-50 border border-gray-200 rounded p-3 max-h-60 overflow-y-auto space-y-2">
                   {projects.length === 0 ? (
                     <p className="text-sm text-gray-500 italic">Chưa có dự án nào trên hệ thống.</p>
                   ) : (
-                    projects.map(project => (
-                      <label key={project._id} className="flex items-center gap-3 cursor-pointer hover:bg-gray-100 p-1.5 rounded transition-colors">
-                        <input
-                          type="checkbox"
-                          checked={formDatasets.includes(project._id)}
-                          onChange={() => toggleDataset(project._id)}
-                          className="w-4 h-4 text-blue-600 rounded cursor-pointer"
-                        />
-                        <span className="text-sm text-gray-800">{project.name}</span>
-                      </label>
-                    ))
+                    projects.map((project) => {
+                      const pid = normalizeProjectId(project._id);
+                      const isChecked = formDatasets.includes(pid);
+                      const projectParts = getProjectPartIds(project);
+                      const isMultiPart = projectParts.length > 1;
+                      const selectedParts = selectedPartsByProject[pid] || [];
+                      const isAllConfirmed = Boolean(confirmAllPartsByProject[pid]);
+                      return (
+                        <div key={project._id} className="rounded hover:bg-gray-100/60 transition-colors">
+                          <label className="flex items-center gap-3 cursor-pointer p-1.5 rounded">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleDataset(project._id)}
+                              className="w-4 h-4 text-blue-600 rounded cursor-pointer"
+                            />
+                            <span className="text-sm text-gray-800">{project.name}</span>
+                            {isMultiPart && (
+                              <span className="text-xs text-gray-500">({projectParts.length} phần)</span>
+                            )}
+                          </label>
+                          {isChecked && isMultiPart && (
+                            <div
+                              role="group"
+                              aria-label={`Chọn phần cho ${project.name}`}
+                              className="ml-7 mb-2 space-y-1.5 rounded border border-gray-200 bg-white p-2"
+                            >
+                              <div className="flex flex-wrap gap-3">
+                                {projectParts.map((partId) => (
+                                  <label key={partId} className="flex items-center gap-1.5 cursor-pointer text-xs text-gray-700">
+                                    <input
+                                      type="checkbox"
+                                      checked={isAllConfirmed || selectedParts.includes(partId)}
+                                      disabled={isAllConfirmed}
+                                      onChange={() => toggleProjectPart(pid, partId)}
+                                      className="w-3.5 h-3.5 text-blue-600 rounded cursor-pointer disabled:opacity-60"
+                                    />
+                                    <span>Phần {partId}</span>
+                                  </label>
+                                ))}
+                              </div>
+                              <label className="flex items-center gap-1.5 cursor-pointer text-xs font-medium text-amber-700 pt-1 border-t border-gray-100">
+                                <input
+                                  type="checkbox"
+                                  checked={isAllConfirmed}
+                                  onChange={() => toggleConfirmAllParts(pid)}
+                                  className="w-3.5 h-3.5 text-amber-600 rounded cursor-pointer"
+                                />
+                                <span>Xác nhận cấp toàn bộ ({projectParts.length} phần)</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>

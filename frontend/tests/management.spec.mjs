@@ -289,3 +289,97 @@ test('Statistics CSV dropdown exports default stats format and legacy 1.07 forma
   await menu.getByRole('button', { name: /CSV tương thích 1\.07/ }).click();
   await expect.poll(() => requests).toEqual(['/api/export/p1', '/api/export/p1?format=legacy']);
 });
+
+test('UserManagement preserves legacy single-part on role edit and requires explicit part selection or confirm-all on multi-part projects', async ({ page }) => {
+  await seedAdminAuth(page);
+  const savedPayloads = [];
+  const p1 = '607f1f77bcf86cd799439101';
+  const p2 = '607f1f77bcf86cd799439102';
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === '/api/projects') {
+      return route.fulfill({
+        json: [
+          { _id: p1, name: 'Dataset One', splitRatios: [100], splitPercent: 100, imagesPerPart: null, partCounts: { 1: 3 } },
+          { _id: p2, name: 'Dataset Two', splitRatios: [50, 50], splitPercent: 50, imagesPerPart: null, partCounts: { 1: 2, 2: 2 } }
+        ]
+      });
+    }
+    if (url.pathname === '/api/users' && req.method() === 'GET') {
+      return route.fulfill({
+        json: [
+          {
+            _id: 'u-legacy',
+            username: 'legacyUser',
+            role: 'user',
+            allowedProjects: [{ _id: p1, name: 'Dataset One' }, { _id: p2, name: 'Dataset Two' }],
+            // Dataset One is a genuine legacy single-part grant (no projectPermissions entry).
+            // Dataset Two has an explicitly revoked empty entry.
+            projectPermissions: [
+              { projectId: { _id: p2, name: 'Dataset Two' }, partIds: [] }
+            ]
+          }
+        ]
+      });
+    }
+    if (url.pathname === '/api/users/u-legacy' && req.method() === 'PUT') {
+      savedPayloads.push(req.postDataJSON());
+      return route.fulfill({ json: { message: 'ok' } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/user-management');
+  const row = page.locator('tbody tr', { hasText: 'legacyUser' });
+  await expect(row).toContainText('Dataset One');
+  await expect(row).not.toContainText('Dataset Two');
+
+  // Open edit modal: Dataset One checked (legacy single-part), Dataset Two unchecked (empty partIds)
+  await row.getByRole('button', { name: 'Sửa' }).click();
+  await expect(page.getByLabel('Dataset One')).toBeChecked();
+  await expect(page.getByLabel('Dataset Two')).not.toBeChecked();
+
+  // Save role change without ticking Dataset Two -> preserves Dataset One, excludes Dataset Two
+  await page.locator('select').nth(1).selectOption('reviewer');
+  await page.getByRole('button', { name: 'Cập nhật' }).click();
+  await expect.poll(() => savedPayloads.length).toBe(1);
+  expect(savedPayloads[0]).toEqual({ role: 'reviewer', allowedProjects: [p1] });
+
+  // Re-open and tick Dataset Two -> shows part checkboxes & confirm-all, all unchecked by default
+  await row.getByRole('button', { name: 'Sửa' }).click();
+  await page.getByLabel('Dataset Two').check();
+  const partsGroup = page.getByRole('group', { name: 'Chọn phần cho Dataset Two' });
+  await expect(partsGroup).toBeVisible();
+  await expect(partsGroup.getByLabel('Phần 1')).not.toBeChecked();
+  await expect(partsGroup.getByLabel('Phần 2')).not.toBeChecked();
+  await expect(partsGroup.getByLabel('Xác nhận cấp toàn bộ (2 phần)')).not.toBeChecked();
+
+  // Saving without choosing a part or confirming all must be blocked client-side
+  await page.getByRole('button', { name: 'Cập nhật' }).click();
+  await expect(page.getByRole('alert')).toContainText('Dataset Two');
+  expect(savedPayloads).toHaveLength(1);
+
+  // Pick ONLY Phần 2 -> sends explicit projectPermissions without confirmAllPartsProjectIds
+  await partsGroup.getByLabel('Phần 2').check();
+  await page.getByRole('button', { name: 'Cập nhật' }).click();
+  await expect.poll(() => savedPayloads.length).toBe(2);
+  expect(savedPayloads[1]).toEqual({
+    role: 'user',
+    allowedProjects: [p1, p2],
+    projectPermissions: [{ projectId: p2, partIds: ['2'] }]
+  });
+
+  // Re-open, tick Dataset Two, check confirm-all -> sends confirmAllPartsProjectIds: [p2]
+  await row.getByRole('button', { name: 'Sửa' }).click();
+  await page.getByLabel('Dataset Two').check();
+  await page.getByRole('group', { name: 'Chọn phần cho Dataset Two' }).getByLabel('Xác nhận cấp toàn bộ (2 phần)').check();
+  await page.getByRole('button', { name: 'Cập nhật' }).click();
+  await expect.poll(() => savedPayloads.length).toBe(3);
+  expect(savedPayloads[2]).toEqual({
+    role: 'user',
+    allowedProjects: [p1, p2],
+    confirmAllPartsProjectIds: [p2]
+  });
+});
