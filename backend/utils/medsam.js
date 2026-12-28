@@ -15,7 +15,7 @@ function validateSamInput(input) {
   return { width, height, box: { x: box.x, y: box.y, width: box.width, height: box.height } };
 }
 
-async function predictMedSAM(image, { box, width, height }, clientSignal) {
+async function predictMedSAM(image, { box, width, height }, clientSignal, { onMeta } = {}) {
   const token = String(process.env.AI_SERVICE_TOKEN || '').trim();
   if (token.length < 32) fail(503, 'Chưa cấu hình kết nối AI service.');
   // Aborting fetch does not stop Python inference. Drain an active request
@@ -42,6 +42,11 @@ async function predictMedSAM(image, { box, width, height }, clientSignal) {
       fail(status, data.message || 'AI service chưa tạo được mask MedSAM.');
     }
     if (!Array.isArray(data.runs)) fail(502, 'AI service trả mask không hợp lệ.');
+    onMeta?.({
+      embeddingCached: Boolean(data.embeddingCached),
+      cacheEpoch: data.cacheEpoch || null,
+      timingsMs: data.timingsMs || null
+    });
     if (!data.runs.length) return { empty: true };
     // Apply exactly the same validation as a saved Brush mask.
     let annotation;
@@ -61,7 +66,7 @@ async function predictMedSAM(image, { box, width, height }, clientSignal) {
   }
 }
 
-async function precomputeMedSAM(image, clientSignal) {
+async function precomputeMedSAM(image, clientSignal, { onMeta } = {}) {
   const token = String(process.env.AI_SERVICE_TOKEN || '').trim();
   if (token.length < 32) fail(503, 'Chưa cấu hình kết nối AI service.');
   // Aborting fetch does not stop Python inference; drain active call cleanly to avoid 429 slot contention.
@@ -86,6 +91,11 @@ async function precomputeMedSAM(image, clientSignal) {
       const status = [400, 409, 422, 429, 503].includes(response.status) ? response.status : 502;
       fail(status, data.message || 'AI service chưa thể chuẩn bị embedding MedSAM.');
     }
+    onMeta?.({
+      embeddingCached: Boolean(data.embeddingCached),
+      cacheEpoch: data.cacheEpoch || null,
+      timingsMs: data.timingsMs || null
+    });
     return {
       ready: Boolean(data.ready ?? true),
       embeddingCached: Boolean(data.embeddingCached),

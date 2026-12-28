@@ -13,6 +13,7 @@ const Image = require('../models/Image');
 const Project = require('../models/Project');
 const User = require('../models/User');
 const router = require('../controllers/segmentation/annotations.routes');
+const { resetMedSamQueueCache, markImageCached, getMedSamQueueStats } = require('../services/segmentation/medsamQueue');
 
 async function listen(t, app) {
   const server = app.listen(0, '127.0.0.1');
@@ -22,6 +23,8 @@ async function listen(t, app) {
 }
 
 async function setup(t, predict) {
+  resetMedSamQueueCache();
+  t.after(() => resetMedSamQueueCache());
   const revoked = new Set();
   t.mock.method(User, 'findById', id => ({ select: async () => revoked.has(id) ? null : { role: 'admin' } }));
   t.mock.method(Image, 'findById', id => ({
@@ -209,6 +212,11 @@ test('Coalesced precompute handles partial cancel, full cancel before execution,
   c4.abort();
   await assert.rejects(p1, { name: 'AbortError' });
   await assert.rejects(pCancelled, { name: 'AbortError' });
+  // Wait for loopback TCP FIN to propagate abort to the server before releasing head.
+  const abortDeadline = Date.now() + 1000;
+  while (getMedSamQueueStats().precomputeWaiting > 2 && Date.now() < abortDeadline) {
+    await new Promise(r => setTimeout(r, 5));
+  }
 
   blockHead.resolve();
   assert.equal((await events(head)).at(-1).state, 'done');
@@ -252,4 +260,323 @@ test('Running precompute notifies waiting segment on same image as processing wi
   const stream = await events(segReq);
   assert.equal(stream[0].state, 'processing');
   assert.equal(stream.at(-1).state, 'done');
+});
+
+test('1 cold image does not block 6 cached segments; cached lane runs 1 at a time', { timeout: 15000 }, async t => {
+  const coldGate = Promise.withResolvers();
+  const coldStarted = Promise.withResolvers();
+  const finished = [];
+  let activeCached = 0;
+  let peakCached = 0;
+
+  const { baseUrl } = await setup(t, async (req, res) => {
+    const key = req.body.image_key;
+    if (key === 'cold.png') {
+      coldStarted.resolve();
+      await coldGate.promise;
+      finished.push('cold');
+      return res.json({ box: req.body.box, runs: [0, 2], embeddingCached: false, cacheEpoch: 'e1' });
+    }
+    peakCached = Math.max(peakCached, ++activeCached);
+    await new Promise(r => setTimeout(r, 15));
+    activeCached -= 1;
+    finished.push(`cached:${req.body.box.x}`);
+    return res.json({ box: req.body.box, runs: [0, 2], embeddingCached: true, cacheEpoch: 'e1' });
+  });
+
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({
+      _id: id,
+      projectId: 'project',
+      storageKey: id === '111111111111111111111111' ? 'cold.png' : 'cached.png'
+    })
+  }));
+  // Prime cache mirror with cached.png
+  markImageCached('cached.png', 'e1');
+
+  const send = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST',
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+
+  const coldReq = send(0, '111111111111111111111111');
+  await coldStarted.promise;
+
+  // Duplicate segment by same actor 0 on cold lane must still return 409
+  const dupRes = await send(0, '222222222222222222222222');
+  assert.equal(dupRes.status, 409);
+
+  // Fire 6 cached segments while cold image is still blocked
+  const cachedReqs = [];
+  for (let i = 1; i <= 6; i++) {
+    cachedReqs.push(send(i, '222222222222222222222222'));
+  }
+  const cachedRes = await Promise.all(cachedReqs);
+  for (const res of cachedRes) {
+    const stream = await events(res);
+    assert.equal(stream.at(-1).state, 'done');
+  }
+  assert.equal(peakCached, 1);
+  assert.deepEqual(finished, ['cached:1', 'cached:2', 'cached:3', 'cached:4', 'cached:5', 'cached:6']);
+
+  coldGate.resolve();
+  const coldStream = await events(await coldReq);
+  assert.equal(coldStream.at(-1).state, 'done');
+  assert.equal(finished.at(-1), 'cold');
+});
+
+test('2 distinct cold images run concurrently, 3rd waits, and same cold image coalesces without duplicate AI call', { timeout: 15000 }, async t => {
+  const prevConc = process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+  process.env.MEDSAM_PREPROCESS_CONCURRENCY = '2';
+  t.after(() => {
+    if (prevConc === undefined) delete process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+    else process.env.MEDSAM_PREPROCESS_CONCURRENCY = prevConc;
+  });
+
+  const gates = {
+    'a.png': Promise.withResolvers(),
+    'b.png': Promise.withResolvers(),
+    'c.png': Promise.withResolvers()
+  };
+  const bothStarted = Promise.withResolvers();
+  const started = [];
+  let active = 0;
+  let peak = 0;
+
+  const { baseUrl } = await setup(t, async (req, res) => {
+    const key = req.body.image_key;
+    started.push(key);
+    peak = Math.max(peak, ++active);
+    if (active === 2 && started.includes('a.png') && started.includes('b.png')) bothStarted.resolve();
+    await gates[key].promise;
+    active -= 1;
+    res.json({ box: req.body.box, runs: [0, 2], embeddingCached: false, cacheEpoch: 'e2' });
+  });
+
+  const idToKey = {
+    'aaaaaaaaaaaaaaaaaaaaaaaa': 'a.png',
+    'bbbbbbbbbbbbbbbbbbbbbbbb': 'b.png',
+    'cccccccccccccccccccccccc': 'c.png'
+  };
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', storageKey: idToKey[id] })
+  }));
+
+  const send = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST',
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+
+  const rA1 = send(1, 'aaaaaaaaaaaaaaaaaaaaaaaa');
+  const rB = send(2, 'bbbbbbbbbbbbbbbbbbbbbbbb');
+  await bothStarted.promise;
+  assert.equal(peak, 2);
+
+  // Same cold image 'a.png' from actor 3 waits behind rA1; distinct 'c.png' from actor 4 waits for a cold slot.
+  const rA2 = send(3, 'aaaaaaaaaaaaaaaaaaaaaaaa');
+  const rC = send(4, 'cccccccccccccccccccccccc');
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(started.slice().sort(), ['a.png', 'b.png']);
+  assert.equal(getMedSamQueueStats().runningCold, 2);
+
+  gates['a.png'].resolve();
+  gates['b.png'].resolve();
+  gates['c.png'].resolve();
+
+  for (const req of [rA1, rB, rA2, rC]) {
+    assert.equal((await events(await req)).at(-1).state, 'done');
+  }
+  assert.equal(peak, 2);
+});
+
+test('Anti-starvation promotes waiting cold segment and precompute after threshold', { timeout: 15000 }, async t => {
+  const prevLimit = process.env.MEDSAM_QUEUE_STARVATION_LIMIT;
+  const prevConc = process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+  process.env.MEDSAM_QUEUE_STARVATION_LIMIT = '2';
+  process.env.MEDSAM_PREPROCESS_CONCURRENCY = '1';
+  t.after(() => {
+    if (prevLimit === undefined) delete process.env.MEDSAM_QUEUE_STARVATION_LIMIT;
+    else process.env.MEDSAM_QUEUE_STARVATION_LIMIT = prevLimit;
+    if (prevConc === undefined) delete process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+    else process.env.MEDSAM_PREPROCESS_CONCURRENCY = prevConc;
+  });
+
+  const order = [];
+  const blockFirstCold = Promise.withResolvers();
+  const handler = async (req, res) => {
+    const key = req.body.image_key;
+    order.push(`seg:${key}`);
+    if (key === 'c0.png') await blockFirstCold.promise;
+    await new Promise(r => setTimeout(r, 10));
+    res.json({ box: req.body.box, runs: [0, 2], embeddingCached: key === 'cached.png', cacheEpoch: 'e3' });
+  };
+  handler.precompute = async (req, res) => {
+    order.push(`pre:${req.body.image_key}`);
+    res.json({ ready: true, embeddingCached: false, cacheEpoch: 'e3' });
+  };
+
+  const { baseUrl } = await setup(t, handler);
+  const idToKey = {
+    '000000000000000000000001': 'c0.png',
+    '000000000000000000000002': 'c1.png',
+    '000000000000000000000003': 'p1.png',
+    '000000000000000000000004': 'cached.png'
+  };
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', storageKey: idToKey[id] })
+  }));
+  markImageCached('cached.png', 'e3');
+
+  const sendSeg = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST',
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+  const sendPre = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam/precompute`, {
+    method: 'POST',
+    headers: { Actor: String(actor) }
+  });
+
+  // Occupy single cold slot with c0.png
+  const r0 = sendSeg(0, '000000000000000000000001');
+  await new Promise(r => setTimeout(r, 15));
+  // Queue a cold segment (c1.png) and a background precompute (p1.png)
+  const rCold = sendSeg(1, '000000000000000000000002');
+  const rPre = sendPre(2, '000000000000000000000003');
+  // Run 3 cached segments (exceeds starvation limit=2) while c0 is still blocked -> bumps bypassCount on pre/cold
+  const rCached1 = sendSeg(3, '000000000000000000000004');
+  const rCached2 = sendSeg(4, '000000000000000000000004');
+  const rCached3 = sendSeg(5, '000000000000000000000004');
+  await Promise.all([rCached1, rCached2, rCached3].map(async p => events(await p)));
+
+  blockFirstCold.resolve();
+  assert.equal((await events(await r0)).at(-1).state, 'done');
+  assert.equal((await events(await rCold)).at(-1).state, 'done');
+  assert.equal((await rPre).status, 200);
+  // Promoted precompute and waiting cold segment must both complete without starvation.
+  assert.ok(order.includes('pre:p1.png'));
+  assert.ok(order.includes('seg:c1.png'));
+});
+
+test('Cancellation and permission revocation race across two lanes', { timeout: 15000 }, async t => {
+  const coldGate = Promise.withResolvers();
+  const coldStarted = Promise.withResolvers();
+  const { baseUrl, revoked } = await setup(t, async (req, res) => {
+    if (req.body.image_key === 'cold.png') {
+      coldStarted.resolve();
+      await coldGate.promise;
+    }
+    res.json({ box: req.body.box, runs: [0, 2], embeddingCached: req.body.image_key === 'cached.png', cacheEpoch: 'e4' });
+  });
+
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({
+      _id: id,
+      projectId: 'project',
+      storageKey: id === '111111111111111111111111' ? 'cold.png' : 'cached.png'
+    })
+  }));
+  markImageCached('cached.png', 'e4');
+
+  const send = (actor, id, signal) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST', signal,
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+
+  const cCancel = new AbortController();
+  const rCold = send(1, '111111111111111111111111');
+  await coldStarted.promise;
+  // Duplicate check on cached lane for actor 1 while actor 1 runs cold -> 409
+  assert.equal((await send(1, '222222222222222222222222')).status, 409);
+
+  // Revoke actor 2 while queued behind cold image -> must receive 403 once cold finishes
+  const rRevoked = send(2, '111111111111111111111111');
+  const rAborted = send(3, '111111111111111111111111', cCancel.signal);
+  revoked.add('2');
+  cCancel.abort();
+  await assert.rejects(rAborted, { name: 'AbortError' });
+
+  coldGate.resolve();
+  assert.equal((await events(await rCold)).at(-1).state, 'done');
+  assert.equal((await events(await rRevoked)).at(-1).status, 403);
+});
+
+test('Segment joins actively running precompute immediately to trigger AI priority upgrade without blocking cached lane', { timeout: 15000 }, async t => {
+  const preGate = Promise.withResolvers();
+  const preStarted = Promise.withResolvers();
+  const joinArrivedWhilePreRunning = Promise.withResolvers();
+  let preStillRunning = false;
+  const aiCalls = [];
+
+  const handler = async (req, res) => {
+    const key = req.body.image_key;
+    aiCalls.push({ kind: 'segment', key, actor: req.body.box.x, preRunning: preStillRunning });
+    if (key === 'cold.png' && req.body.box.x === 1) {
+      if (preStillRunning) joinArrivedWhilePreRunning.resolve();
+      await preGate.promise;
+    }
+    res.json({ box: req.body.box, runs: [0, 2], embeddingCached: key === 'cached.png', cacheEpoch: 'e5' });
+  };
+  handler.precompute = async (req, res) => {
+    preStillRunning = true;
+    aiCalls.push({ kind: 'precompute', key: req.body.image_key });
+    preStarted.resolve();
+    await preGate.promise;
+    preStillRunning = false;
+    res.json({ ready: true, embeddingCached: false, cacheEpoch: 'e5' });
+  };
+
+  const { baseUrl, revoked } = await setup(t, handler);
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({
+      _id: id,
+      projectId: 'project',
+      storageKey: id === '111111111111111111111111' ? 'cold.png' : 'cached.png'
+    })
+  }));
+  markImageCached('cached.png', 'e5');
+
+  const sendSeg = (actor, id, signal) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST', signal,
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+  const sendPre = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam/precompute`, {
+    method: 'POST', headers: { Actor: String(actor) }
+  });
+
+  // 1) Start background precompute for cold.png
+  const preReq = sendPre(10, '111111111111111111111111');
+  await preStarted.promise;
+
+  // 2) User 1 sends /segment(cold.png) -> must join immediately BEFORE preGate resolves!
+  const joinReq = sendSeg(1, '111111111111111111111111');
+  await joinArrivedWhilePreRunning.promise;
+  assert.equal(getMedSamQueueStats().runningJoining, 1);
+
+  // 3) Duplicate segment by user 1 must still return 409
+  assert.equal((await sendSeg(1, '222222222222222222222222')).status, 409);
+
+  // 4) Cached segment by user 2 must complete IMMEDIATELY without being blocked by joining segment!
+  const cachedRes = await sendSeg(2, '222222222222222222222222');
+  assert.equal((await events(cachedRes)).at(-1).state, 'done');
+
+  // 5) 2nd segment on same cold.png by user 3 waits in FIFO behind user 1's joining segment
+  //    Revoked user 4 on cold.png receives 403 once released.
+  const secondColdSeg = sendSeg(3, '111111111111111111111111');
+  const revokedColdSeg = sendSeg(4, '111111111111111111111111');
+  revoked.add('4');
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(aiCalls.filter(c => c.kind === 'segment' && c.key === 'cold.png').length, 1);
+
+  // 6) Release preGate -> precompute, joining seg, and 2nd seg all complete cleanly; revoked gets 403.
+  preGate.resolve();
+  assert.equal((await preReq).status, 200);
+  assert.equal((await events(await joinReq)).at(-1).state, 'done');
+  assert.equal((await events(await secondColdSeg)).at(-1).state, 'done');
+  assert.equal((await events(await revokedColdSeg)).at(-1).status, 403);
+  assert.equal(getMedSamQueueStats().runningJoining, 0);
 });

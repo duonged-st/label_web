@@ -66,10 +66,10 @@ async function predictImageSam(user, imageId, body, signal, { onActivityImage, p
     imageKey: getImageObjectName(initialImage),
     signal,
     progress,
-    execute: async () => {
+    execute: async ({ onMeta } = {}) => {
       const { image } = await currentImage();
       signal.throwIfAborted();
-      const result = await predictMedSAM(image, input, signal);
+      const result = await predictMedSAM(image, input, signal, { onMeta });
       signal.throwIfAborted();
       await currentImage();
       return result;
@@ -90,8 +90,8 @@ async function precomputeImageSam(user, imageId, signal, { onActivityImage } = {
     imageKey,
     signal,
     verifyAccess,
-    execute: async (execSignal) => {
-      const result = await precomputeMedSAM(image, execSignal);
+    execute: async (execSignal, { onMeta } = {}) => {
+      const result = await precomputeMedSAM(image, execSignal, { onMeta });
       return result;
     }
   });
