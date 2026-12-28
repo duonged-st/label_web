@@ -180,6 +180,15 @@ function createAbortError(message = 'Yêu cầu đã bị hủy.') {
   return Object.assign(new Error(message), { name: 'AbortError' });
 }
 
+function createSupersededError(message = 'Yêu cầu chuẩn bị SAM trước đó đã được thay thế.') {
+  return Object.assign(new Error(message), {
+    name: 'AbortError',
+    status: 409,
+    code: 'PRECOMPUTE_SUPERSEDED',
+    superseded: true
+  });
+}
+
 function cleanupWaiter(waiter) {
   if (waiter.signal && waiter.onAbort) {
     waiter.signal.removeEventListener('abort', waiter.onAbort);
@@ -270,6 +279,7 @@ async function runPrecomputeJob(job) {
     }
   });
   markImageCached(job.imageKey, job.lastMeta?.cacheEpoch || job.cacheEpoch);
+  job.closing = true;
   // Settle any waiter that joined while execution was in flight (with fresh access check).
   for (const waiter of [...job.waiters]) {
     if (waiter.settled) continue;
@@ -317,6 +327,7 @@ function launchJob(job, lane) {
         job.reject(error);
       } else {
         outcome = 'error';
+        job.closing = true;
         for (const waiter of [...job.waiters]) {
           if (waiter.settled) continue;
           cleanupWaiter(waiter);
@@ -512,17 +523,18 @@ function enqueueMedSam({ userId, imageKey = null, signal, progress = () => {}, e
   });
 }
 
-function cancelOwnerQueuedPrecompute(owner) {
+function cancelOwnerQueuedPrecompute(owner, keepImageKey = null) {
   let changed = false;
   for (let i = precomputeWaiting.length - 1; i >= 0; i -= 1) {
     const job = precomputeWaiting[i];
+    if (keepImageKey && job.imageKey === keepImageKey) continue;
     for (let j = job.waiters.length - 1; j >= 0; j -= 1) {
       const waiter = job.waiters[j];
       if (waiter.owner !== owner) continue;
       job.waiters.splice(j, 1);
       if (!waiter.settled) {
         cleanupWaiter(waiter);
-        waiter.reject(createAbortError('Yêu cầu chuẩn bị SAM trước đó đã bị hủy.'));
+        waiter.reject(createSupersededError());
       }
       changed = true;
     }
@@ -542,7 +554,7 @@ function enqueueMedSamPrecompute({ userId, imageKey, signal, verifyAccess = asyn
     throw Object.assign(new Error('Thiếu khóa ảnh để chuẩn bị SAM.'), { status: 400 });
   }
 
-  cancelOwnerQueuedPrecompute(owner);
+  cancelOwnerQueuedPrecompute(owner, key);
 
   return new Promise((resolve, reject) => {
     let targetJob = null;
@@ -552,17 +564,7 @@ function enqueueMedSamPrecompute({ userId, imageKey, signal, verifyAccess = asyn
         break;
       }
     }
-    if (targetJob) {
-      // Avoid stale duplicate waiter for same owner on the same running job.
-      for (let i = targetJob.waiters.length - 1; i >= 0; i -= 1) {
-        const prev = targetJob.waiters[i];
-        if (prev.owner === owner && !prev.settled) {
-          targetJob.waiters.splice(i, 1);
-          cleanupWaiter(prev);
-          prev.reject(createAbortError('Yêu cầu chuẩn bị SAM đã được thay thế.'));
-        }
-      }
-    } else {
+    if (!targetJob) {
       targetJob = precomputeWaiting.find((job) => job.imageKey === key) || null;
     }
 

@@ -31,6 +31,12 @@ router.post('/segmentation/images/:imageId/sam/precompute', async (req, res) => 
     res.set('Cache-Control', 'no-store').json(result);
   } catch (error) {
     if (res.destroyed || res.writableEnded || controller.signal.aborted) return;
+    if (error?.name === 'AbortError' && !error.status) {
+      return res.status(409).set('Cache-Control', 'no-store').json({
+        message: error.message || 'Yêu cầu chuẩn bị SAM đã bị hủy.',
+        cancelled: true
+      });
+    }
     sendError(res, error);
   }
 });

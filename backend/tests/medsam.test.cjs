@@ -580,3 +580,236 @@ test('Segment joins actively running precompute immediately to trigger AI priori
   assert.equal((await events(await revokedColdSeg)).at(-1).status, 403);
   assert.equal(getMedSamQueueStats().runningJoining, 0);
 });
+
+test('1 account opening 5 tabs on the same image coalesces precompute with 0 HTTP 500, replaces other-image precompute with 409, and keeps 409 on duplicate mask', { timeout: 15000 }, async t => {
+  const errLogs = [];
+  t.mock.method(console, 'error', (...args) => errLogs.push(args));
+
+  const runningGate = Promise.withResolvers();
+  const runningStarted = Promise.withResolvers();
+  const queuedBlockGate = Promise.withResolvers();
+  const queuedBlockStarted = Promise.withResolvers();
+  const precomputeCalls = [];
+
+  const handler = async (req, res) => {
+    const key = req.body.image_key;
+    if (key === 'blocker.png') {
+      queuedBlockStarted.resolve();
+      await queuedBlockGate.promise;
+    }
+    res.json({ box: req.body.box, runs: [0, 2], embeddingCached: false, cacheEpoch: 'e6' });
+  };
+  handler.precompute = async (req, res) => {
+    const key = req.body.image_key;
+    precomputeCalls.push(key);
+    if (key === 'same-running.png') {
+      runningStarted.resolve();
+      await runningGate.promise;
+    }
+    res.json({ ready: true, embeddingCached: false, cacheEpoch: 'e6' });
+  };
+
+  const { baseUrl } = await setup(t, handler);
+  const idToKey = {
+    '100000000000000000000001': 'same-running.png',
+    '100000000000000000000002': 'same-queued.png',
+    '100000000000000000000003': 'other-image.png',
+    '100000000000000000000004': 'blocker.png'
+  };
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', storageKey: idToKey[id] })
+  }));
+
+  const sendPre = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam/precompute`, {
+    method: 'POST', headers: { Actor: String(actor) }
+  });
+  const sendSeg = (actor, id) => fetch(`${baseUrl}/segmentation/images/${id}/sam`, {
+    method: 'POST',
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 1, width: 8, height: 8 } })
+  });
+
+  // Case A: 5 tabs from same account (user 7) while precompute is actively running
+  const runTab1 = sendPre(7, '100000000000000000000001');
+  await runningStarted.promise;
+  const runTabs2to5 = [2, 3, 4, 5].map(() => sendPre(7, '100000000000000000000001'));
+  await new Promise(r => setTimeout(r, 30));
+  runningGate.resolve();
+  const runResponses = await Promise.all([runTab1, ...runTabs2to5]);
+  for (const res of runResponses) {
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ready, true);
+  }
+  assert.equal(precomputeCalls.filter(k => k === 'same-running.png').length, 1);
+
+  // Case B: 5 tabs from same account while precompute is queued behind a cold segment,
+  // plus switching to another image replaces the queued precompute with 409 (NOT 500)
+  const blocker = sendSeg(12, '100000000000000000000004');
+  await queuedBlockStarted.promise;
+  // Duplicate interactive mask request by same account must STILL return 409
+  assert.equal((await sendSeg(12, '100000000000000000000004')).status, 409);
+
+  const queuedTabs = Array.from({ length: 5 }, () => sendPre(7, '100000000000000000000002'));
+  await new Promise(r => setTimeout(r, 30));
+  // Keep only 1 queued precompute job for all 5 tabs on same-queued.png
+  assert.equal(getMedSamQueueStats().precomputeWaiting, 1);
+
+  // Switch user 7 to other-image.png -> queued same-queued.png tabs get 409 PRECOMPUTE_SUPERSEDED (never 500)
+  const switchedReq = sendPre(7, '100000000000000000000003');
+  const supersededResponses = await Promise.all(queuedTabs);
+  for (const res of supersededResponses) {
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.code, 'PRECOMPUTE_SUPERSEDED');
+  }
+
+  queuedBlockGate.resolve();
+  assert.equal((await events(await blocker)).at(-1).state, 'done');
+  assert.equal((await switchedReq).status, 200);
+  assert.equal(precomputeCalls.filter(k => k === 'same-queued.png').length, 0);
+  assert.equal(precomputeCalls.filter(k => k === 'other-image.png').length, 1);
+  assert.equal(errLogs.length, 0);
+  const stats = getMedSamQueueStats();
+  assert.equal(stats.running, 0);
+  assert.equal(stats.waiting, 0);
+  assert.equal(stats.precomputeWaiting, 0);
+});
+
+test('5 distinct accounts on the same image coalesce precompute once and receive their own exact masks', { timeout: 15000 }, async t => {
+  const errLogs = [];
+  t.mock.method(console, 'error', (...args) => errLogs.push(args));
+
+  const preGate = Promise.withResolvers();
+  const preStarted = Promise.withResolvers();
+  const precomputeCalls = [];
+
+  const handler = async (req, res) => {
+    const actor = req.body.box.x;
+    res.json({ box: req.body.box, runs: [0, actor], embeddingCached: true, cacheEpoch: 'e7' });
+  };
+  handler.precompute = async (req, res) => {
+    precomputeCalls.push(req.body.image_key);
+    preStarted.resolve();
+    await preGate.promise;
+    res.json({ ready: true, embeddingCached: false, cacheEpoch: 'e7' });
+  };
+
+  const { baseUrl, revoked } = await setup(t, handler);
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({ _id: id, projectId: 'project', storageKey: 'shared-5.png' })
+  }));
+
+  const sendPre = actor => fetch(`${baseUrl}/segmentation/images/200000000000000000000001/sam/precompute`, {
+    method: 'POST', headers: { Actor: String(actor) }
+  });
+  const sendSeg = actor => fetch(`${baseUrl}/segmentation/images/200000000000000000000001/sam`, {
+    method: 'POST',
+    headers: { Actor: String(actor), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width: 32, height: 32, box: { x: actor, y: 2, width: 6, height: 6 } })
+  });
+
+  const pFirst = sendPre(1);
+  await preStarted.promise;
+  const pOthers = [2, 3, 4, 5].map(sendPre);
+  await new Promise(r => setTimeout(r, 30));
+  // Revoke account 4 while waiting
+  revoked.add('4');
+  preGate.resolve();
+
+  const preResponses = await Promise.all([pFirst, ...pOthers]);
+  for (const [idx, res] of preResponses.entries()) {
+    const actor = idx + 1;
+    if (actor === 4) assert.equal(res.status, 403);
+    else {
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).ready, true);
+    }
+  }
+  assert.deepEqual(precomputeCalls, ['shared-5.png']);
+
+  // All 4 remaining accounts create masks concurrently and receive their exact own box & runs
+  const segResponses = await Promise.all([1, 2, 3, 5].map(sendSeg));
+  for (const [idx, res] of segResponses.entries()) {
+    const actor = [1, 2, 3, 5][idx];
+    const done = (await events(res)).at(-1);
+    assert.equal(done.state, 'done');
+    assert.equal(done.result.baseShape.box.x, actor);
+    assert.deepEqual(done.result.baseShape.runs, [0, actor]);
+  }
+  assert.equal(errLogs.length, 0);
+  const stats = getMedSamQueueStats();
+  assert.equal(stats.running, 0);
+  assert.equal(stats.waiting, 0);
+  assert.equal(stats.precomputeWaiting, 0);
+});
+
+test('7 distinct accounts on 7 different images precompute and segment with no deadlock or mask mix-up', { timeout: 15000 }, async t => {
+  const errLogs = [];
+  t.mock.method(console, 'error', (...args) => errLogs.push(args));
+
+  const prevConc = process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+  process.env.MEDSAM_PREPROCESS_CONCURRENCY = '2';
+  t.after(() => {
+    if (prevConc === undefined) delete process.env.MEDSAM_PREPROCESS_CONCURRENCY;
+    else process.env.MEDSAM_PREPROCESS_CONCURRENCY = prevConc;
+  });
+
+  const precomputeCalls = [];
+  let activePre = 0;
+  let peakPre = 0;
+
+  const handler = async (req, res) => {
+    const key = req.body.image_key;
+    const imgNum = Number(key.match(/img-(\d+)\.png/)[1]);
+    await new Promise(r => setTimeout(r, (8 - imgNum) * 3));
+    res.json({ box: req.body.box, runs: [0, imgNum], embeddingCached: true, cacheEpoch: 'e8' });
+  };
+  handler.precompute = async (req, res) => {
+    peakPre = Math.max(peakPre, ++activePre);
+    precomputeCalls.push(req.body.image_key);
+    await new Promise(r => setTimeout(r, 15));
+    activePre -= 1;
+    res.json({ ready: true, embeddingCached: false, cacheEpoch: 'e8' });
+  };
+
+  const { baseUrl } = await setup(t, handler);
+  const ids = Array.from({ length: 7 }, (_, i) => `30000000000000000000000${i + 1}`);
+  t.mock.method(Image, 'findById', id => ({
+    select: async () => ({
+      _id: id,
+      projectId: 'project',
+      storageKey: `img-${Number(id.slice(-1))}.png`
+    })
+  }));
+
+  const preResponses = await Promise.all(ids.map((id, i) => fetch(
+    `${baseUrl}/segmentation/images/${id}/sam/precompute`,
+    { method: 'POST', headers: { Actor: String(i + 1) } }
+  )));
+  for (const res of preResponses) {
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ready, true);
+  }
+  assert.ok(peakPre <= 2, `Expected max cold concurrency <= 2, got ${peakPre}`);
+  assert.deepEqual(precomputeCalls.slice().sort(), Array.from({ length: 7 }, (_, i) => `img-${i + 1}.png`));
+
+  const segResponses = await Promise.all(ids.map((id, i) => fetch(
+    `${baseUrl}/segmentation/images/${id}/sam`,
+    {
+      method: 'POST',
+      headers: { Actor: String(i + 1), Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ width: 32, height: 32, box: { x: i + 1, y: 1, width: 8, height: 6 } })
+    }
+  )));
+  for (const [i, res] of segResponses.entries()) {
+    const done = (await events(res)).at(-1);
+    assert.equal(done.state, 'done');
+    assert.equal(done.result.baseShape.box.x, i + 1);
+    assert.deepEqual(done.result.baseShape.runs, [0, i + 1]);
+  }
+  assert.equal(errLogs.length, 0);
+  const stats = getMedSamQueueStats();
+  assert.equal(stats.running, 0);
+  assert.equal(stats.waiting, 0);
+  assert.equal(stats.precomputeWaiting, 0);
+});
