@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const Evaluation = require('../models/Evaluation');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
@@ -9,7 +10,7 @@ const { normalizeClassificationEvaluations } = require('../utils/classificationC
 const { reviewFor } = require('../utils/segmentationReview');
 const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../utils/segmentationState');
 const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
-const { getImagePartMap, getProjectPermissionEntry } = require('../utils/projectAccess');
+const { normalizeId, getImagePartMap, getEffectiveProjectAccess } = require('../utils/projectAccess');
 const router = express.Router();
 
 router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
@@ -64,18 +65,18 @@ router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
 
 router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
-    const projects = await Project.find().select('_id name splitRatios splitPercent imagesPerPart').sort({ createdAt: -1 }).lean();
+    const projects = await Project.find().select('_id name splitRatios splitPercent imagesPerPart partSequence +splitPending').sort({ createdAt: -1 }).lean();
     const projectIds = projects.map((project) => project._id);
-    const validProjectIds = new Set(projectIds.map(String));
+    const validProjectIds = new Set(projectIds.map(normalizeId));
     const images = projectIds.length > 0
       ? await Image.find({ projectId: { $in: projectIds }, deletionPending: { $ne: true } })
         .select('_id filename projectId partId uploadDate createdAt deletionPending')
         .lean()
       : [];
 
-    const imagesById = new Map(images.map((imageDoc) => [String(imageDoc._id), imageDoc]));
+    const imagesById = new Map(images.map((imageDoc) => [normalizeId(imageDoc._id), imageDoc]));
     const imagesByProject = images.reduce((accumulator, imageDoc) => {
-      const projectId = String(imageDoc.projectId);
+      const projectId = normalizeId(imageDoc.projectId);
       if (!accumulator.has(projectId)) {
         accumulator.set(projectId, []);
       }
@@ -85,7 +86,8 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
 
     const projectContexts = new Map();
     projects.forEach((project) => {
-      const projectImages = imagesByProject.get(String(project._id)) || [];
+      const projectId = normalizeId(project._id);
+      const projectImages = imagesByProject.get(projectId) || [];
       const { map: imagePartMap } = getImagePartMap(projectImages, project.splitRatios || [], project.splitPercent || 100, project.imagesPerPart || null);
       const partCounts = {};
 
@@ -95,35 +97,27 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
         partCounts[partId] = (partCounts[partId] || 0) + 1;
       });
 
-      projectContexts.set(String(project._id), {
+      projectContexts.set(projectId, {
+        project,
         totalImages: projectImages.length,
         partCounts
       });
     });
 
     const users = await User.find().select('_id username role allowedProjects projectPermissions').lean();
-    const usersById = new Map(users.map((user) => [String(user._id), user]));
+    const usersById = new Map(users.map((user) => [normalizeId(user._id), user]));
     const assignedCountsByUserId = new Map();
 
     users.forEach((user) => {
       let totalAssigned = 0;
 
-      projectContexts.forEach((projectContext, projectId) => {
-        const permissionEntry = getProjectPermissionEntry(user, projectId);
-        const partIds = Array.isArray(permissionEntry?.partIds) ? permissionEntry.partIds.map(String) : [];
-
-        if (partIds.length > 0) {
-          totalAssigned += partIds.reduce((sum, partId) => sum + (projectContext.partCounts[partId] || 0), 0);
-          return;
-        }
-
-        const allowedProjects = Array.isArray(user.allowedProjects) ? user.allowedProjects : [];
-        if (allowedProjects.some((allowedProjectId) => String(allowedProjectId) === String(projectId))) {
-          totalAssigned += projectContext.totalImages;
-        }
+      projectContexts.forEach((projectContext) => {
+        const access = getEffectiveProjectAccess(user, projectContext.project);
+        if (!access.hasAccess || access.source === 'admin') return;
+        totalAssigned += access.partIds.reduce((sum, partId) => sum + (projectContext.partCounts[partId] || 0), 0);
       });
 
-      assignedCountsByUserId.set(String(user._id), totalAssigned);
+      assignedCountsByUserId.set(normalizeId(user._id), totalAssigned);
     });
 
     const rawEvaluations = projectIds.length > 0
@@ -133,7 +127,7 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       : [];
     const attachedEvaluations = rawEvaluations.map((ev) => ({
       ...ev,
-      imageId: imagesById.get(String(ev.imageId)) || null
+      imageId: imagesById.get(normalizeId(ev.imageId)) || null
     }));
     const normalized = normalizeClassificationEvaluations(attachedEvaluations, { validProjectIds });
 
@@ -173,7 +167,7 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       });
 
     const projectStats = projects.map((p) => {
-      const projectId = String(p._id);
+      const projectId = normalizeId(p._id);
       const totalImages = (imagesByProject.get(projectId) || []).length;
       const projectEntries = entriesByProject.get(projectId) || [];
       const labeledImages = new Set(projectEntries.map((entry) => entry.imageId)).size;
@@ -212,13 +206,17 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
 router.get('/statistics/user/:userId', verifyAdmin, async (req, res) => {
   try {
     const { userId } = req.params;
+    if (!mongoose.isValidObjectId(userId)) {
+      return res.status(400).json({ message: 'Mã người dùng không hợp lệ!' });
+    }
+    const normalizedUserId = normalizeId(userId);
 
-    const user = await User.findById(userId).select('username').lean();
+    const user = await User.findById(normalizedUserId).select('username').lean();
     if (!user) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng.' });
     }
 
-    const evaluations = await Evaluation.find({ userId })
+    const evaluations = await Evaluation.find({ userId: normalizedUserId })
       .populate({ path: 'imageId', select: 'filename storageKey path projectId uploadDate createdAt deletionPending', match: { deletionPending: { $ne: true } } })
       .populate({ path: 'projectId', select: '_id name' })
       .select('imageId userId projectId finalLabels evaluatedAt')

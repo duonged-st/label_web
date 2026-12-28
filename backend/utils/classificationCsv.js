@@ -1,7 +1,7 @@
 const { getImageDisplayName } = require('./imageFile');
+const { normalizeId } = require('./projectAccess');
 
 const compare = (a, b) => a.localeCompare(b, 'vi', { sensitivity: 'base' }) || a.localeCompare(b);
-const idOf = (value) => value ? String(value._id || value) : '';
 
 const csvField = (value) => {
   let text = value == null ? '' : String(value);
@@ -21,20 +21,23 @@ function normalizeClassificationEvaluations(evaluations, options = {}) {
     validProjectIds = null,
     requireValidProject = false
   } = options;
-  const expectedProjectId = projectId ? String(projectId) : '';
+  const expectedProjectId = normalizeId(projectId);
+  const validProjectIdSet = validProjectIds
+    ? new Set(Array.from(validProjectIds, (id) => normalizeId(id)).filter(Boolean))
+    : null;
   const deduped = new Map();
 
   for (const evaluation of evaluations || []) {
     const image = evaluation?.imageId;
-    const imageId = idOf(image);
-    const userId = idOf(evaluation?.userId);
+    const imageId = normalizeId(image);
+    const userId = normalizeId(evaluation?.userId);
     if (!image || typeof image !== 'object' || !String(image.filename || '').trim() || image.deletionPending || !imageId || !userId) {
       continue;
     }
 
-    const evalProjectId = idOf(evaluation?.projectId);
-    const imageProjectId = idOf(image?.projectId);
-    if (requireValidProject && (evaluation?.projectId === null || !evalProjectId)) {
+    const evalProjectId = normalizeId(evaluation?.projectId);
+    const imageProjectId = normalizeId(image?.projectId);
+    if (requireValidProject && (evaluation?.projectId == null || !evalProjectId)) {
       continue;
     }
     if (evalProjectId && imageProjectId && evalProjectId !== imageProjectId) {
@@ -46,14 +49,14 @@ function normalizeClassificationEvaluations(evaluations, options = {}) {
       }
     }
     const resolvedProjectId = imageProjectId || evalProjectId;
-    if (validProjectIds && (!resolvedProjectId || !validProjectIds.has(resolvedProjectId))) {
+    if (validProjectIdSet && (!resolvedProjectId || !validProjectIdSet.has(resolvedProjectId))) {
       continue;
     }
 
     const key = `${imageId}::${userId}`;
     const previous = deduped.get(key);
     const time = new Date(evaluation.evaluatedAt || 0).getTime() || 0;
-    const recordId = idOf(evaluation._id);
+    const recordId = normalizeId(evaluation._id);
 
     // The database enforces uniqueness, but older duplicate records must not inflate votes.
     if (!previous || time > previous.time || (time === previous.time && recordId > previous.recordId)) {
@@ -104,7 +107,15 @@ function classificationCsv(evaluations, usernames = new Map(), options = {}) {
     usedUsers.add(entry.userId);
   }
 
-  const annotators = [...usedUsers].map((id) => ({ id, name: usernames.get(id) || `Người dùng đã xóa (${id})` }))
+  const normalizedUsernames = new Map();
+  if (usernames && typeof usernames.entries === 'function') {
+    for (const [id, name] of usernames.entries()) {
+      const normalizedKey = normalizeId(id);
+      if (normalizedKey) normalizedUsernames.set(normalizedKey, name);
+    }
+  }
+
+  const annotators = [...usedUsers].map((id) => ({ id, name: normalizedUsernames.get(id) || `Người dùng đã xóa (${id})` }))
     .sort((a, b) => compare(a.name, b.name) || compare(a.id, b.id));
   const nameCounts = new Map();
   annotators.forEach(({ name }) => nameCounts.set(name, (nameCounts.get(name) || 0) + 1));

@@ -33,6 +33,7 @@ const IMG_3_ID = '507f1f77bcf86cd799439203';
 const IMG_DEL_ID = '507f1f77bcf86cd799439204';
 const IMG_P2_ID = '507f1f77bcf86cd799439205';
 const IMG_ORPHAN_ID = '507f1f77bcf86cd799439299';
+const IMG_DELETED_PROJ_ID = '507f1f77bcf86cd799439298';
 const IMG_EMPTY_LATEST_ID = '507f1f77bcf86cd799439206';
 
 const PROJECTS = [
@@ -53,7 +54,8 @@ const IMAGES = [
   { _id: IMG_3_ID, filename: 'unlabeled.png', projectId: PROJECT_1_ID, partId: null, deletionPending: false },
   { _id: IMG_DEL_ID, filename: 'deleting.png', projectId: PROJECT_1_ID, partId: null, deletionPending: true },
   { _id: IMG_EMPTY_LATEST_ID, filename: 'cleared.png', projectId: PROJECT_1_ID, partId: null, deletionPending: false },
-  { _id: IMG_P2_ID, filename: 'beta.png', projectId: PROJECT_2_ID, partId: null, deletionPending: false }
+  { _id: IMG_P2_ID, filename: 'beta.png', projectId: PROJECT_2_ID, partId: null, deletionPending: false },
+  { _id: IMG_DELETED_PROJ_ID, filename: 'deleted_project.png', projectId: ORPHAN_PROJECT_ID, partId: null, deletionPending: false }
 ];
 
 // Single tricky dataset shared across unit + all 4 HTTP endpoints.
@@ -76,6 +78,8 @@ const RAW_EVALUATIONS = [
   { _id: 'e9', imageId: IMG_P2_ID, userId: AN_ID, projectId: ORPHAN_PROJECT_ID, finalLabels: ['U'], evaluatedAt: '2026-05-07T00:00:00Z' },
   // Cross-project mismatch (evaluation says PROJECT_1, image belongs to PROJECT_2)
   { _id: 'e10', imageId: IMG_P2_ID, userId: AN_ID, projectId: PROJECT_1_ID, finalLabels: ['U'], evaluatedAt: '2026-05-08T00:00:00Z' },
+  // Orphaned project with BOTH leftover Image and Evaluation in DB (must be excluded everywhere)
+  { _id: 'e12', imageId: IMG_DELETED_PROJ_ID, userId: AN_ID, projectId: ORPHAN_PROJECT_ID, finalLabels: ['U'], evaluatedAt: '2026-05-10T00:00:00Z' },
   // Valid record in PROJECT_2
   { _id: 'e11', imageId: IMG_P2_ID, userId: AN_ID, projectId: PROJECT_2_ID, finalLabels: ['=SUM(1,1)'], evaluatedAt: '2026-05-09T00:00:00Z' }
 ];
@@ -187,25 +191,34 @@ before(async () => {
 after(() => server?.close());
 
 function mockDatabase(t) {
-  const userMap = new Map(USERS.map((u) => [String(u._id), u]));
-  t.mock.method(User, 'findById', (id) => makeQuery(() => userMap.get(String(id)) || null));
+  const userMap = new Map(USERS.map((u) => [String(u._id).toLowerCase(), u]));
+  const projectMap = new Map(PROJECTS.map((p) => [String(p._id).toLowerCase(), p]));
+  t.mock.method(User, 'findById', (id) => makeQuery(() => userMap.get(String(id).toLowerCase()) || null));
   t.mock.method(User, 'find', (filter = {}) => makeQuery(() => {
     if (filter._id?.$in) {
-      const wanted = new Set(filter._id.$in.map(String));
-      return USERS.filter((u) => wanted.has(String(u._id)));
+      const wanted = new Set(filter._id.$in.map((v) => String(v).toLowerCase()));
+      return USERS.filter((u) => wanted.has(String(u._id).toLowerCase()));
     }
     return USERS;
   }));
   t.mock.method(Project, 'find', () => makeQuery(() => PROJECTS));
+  t.mock.method(Project, 'findById', (id) => makeQuery(() => projectMap.get(String(id).toLowerCase()) || null));
   t.mock.method(Image, 'find', (filter = {}) => makeQuery(() => IMAGES.filter((img) => {
-    if (filter.projectId?.$in && !filter.projectId.$in.map(String).includes(String(img.projectId))) return false;
+    if (filter.projectId?.$in && !filter.projectId.$in.map((v) => String(v).toLowerCase()).includes(String(img.projectId).toLowerCase())) return false;
     if (filter.deletionPending?.$ne === true && img.deletionPending === true) return false;
     return true;
   })));
   t.mock.method(Evaluation, 'find', (filter = {}) => makeQuery((populateCalls) => {
     const matched = filter.projectId?.$in
-      ? RAW_EVALUATIONS.filter((ev) => filter.projectId.$in.map(String).includes(String(ev.projectId))).map((ev) => ({ ...ev }))
-      : resolveEvaluations(filter, populateCalls);
+      ? RAW_EVALUATIONS.filter((ev) => filter.projectId.$in.map((v) => String(v).toLowerCase()).includes(String(ev.projectId).toLowerCase())).map((ev) => ({ ...ev }))
+      : resolveEvaluations(
+          {
+            ...filter,
+            ...(filter.projectId ? { projectId: String(filter.projectId).toLowerCase() } : {}),
+            ...(filter.userId ? { userId: String(filter.userId).toLowerCase() } : {})
+          },
+          populateCalls
+        );
     return matched;
   }));
 }
@@ -366,4 +379,82 @@ test('Dashboard, user statistics, project CSV (stats & legacy), and user CSV sta
   ]);
   // Distinct image names in user CSV match count of user statistics (here filenames are distinct)
   assert.equal(new Set(userTable.slice(1).map((r) => r[0])).size, userStats.evaluations.length);
+});
+
+test('Deleted project with leftover images and evaluations returns 404 on CSV export and is excluded everywhere', async (t) => {
+  mockDatabase(t);
+
+  const orphanStatsRes = await get(`/export/${ORPHAN_PROJECT_ID}`);
+  assert.equal(orphanStatsRes.status, 404);
+  const orphanLegacyRes = await get(`/export/${ORPHAN_PROJECT_ID}?format=legacy`);
+  assert.equal(orphanLegacyRes.status, 404);
+  const orphanUpperRes = await get(`/export/${ORPHAN_PROJECT_ID.toUpperCase()}`);
+  assert.equal(orphanUpperRes.status, 404);
+
+  const dash = await (await get('/statistics/dashboard')).json();
+  assert.equal(dash.totalLabeledImages, 3);
+  assert.ok(!dash.projectStatistics.some((p) => String(p._id).toLowerCase() === ORPHAN_PROJECT_ID));
+
+  const userStats = await (await get(`/statistics/user/${AN_ID}`)).json();
+  assert.ok(!userStats.evaluations.some((ev) => String(ev.filename) === 'deleted_project.png'));
+
+  const userCsvRes = await get(`/export/user/${AN_ID}`);
+  const userTable = await parseCsvRows(userCsvRes);
+  assert.ok(!userTable.some((row) => row[0] === 'deleted_project.png'));
+});
+
+test('Uppercase and lowercase ObjectIds produce identical CSV and statistics responses', async (t) => {
+  mockDatabase(t);
+
+  // Unit check: mixed-case ObjectIds and username map keys
+  const mixedUsernames = new Map([[AN_ID.toUpperCase(), 'An'], [BINH_ID.toUpperCase(), 'Bình']]);
+  const sampleEval = [
+    { _id: 'e1', imageId: { _id: IMG_1_ID.toUpperCase(), filename: 'scan.png', projectId: PROJECT_1_ID.toUpperCase() }, userId: AN_ID.toUpperCase(), projectId: PROJECT_1_ID.toUpperCase(), finalLabels: ['U'], evaluatedAt: '2026-05-02T00:00:00Z' },
+    { _id: 'e2', imageId: { _id: IMG_1_ID.toLowerCase(), filename: 'scan.png', projectId: PROJECT_1_ID.toLowerCase() }, userId: AN_ID.toLowerCase(), projectId: PROJECT_1_ID.toLowerCase(), finalLabels: ['Viêm'], evaluatedAt: '2026-05-03T00:00:00Z' }
+  ];
+  const lowerUnit = classificationCsv(sampleEval, new Map([[AN_ID, 'An']]), {
+    format: 'stats',
+    projectId: PROJECT_1_ID.toLowerCase(),
+    validProjectIds: new Set([PROJECT_1_ID.toLowerCase()]),
+    requireValidProject: true
+  });
+  const upperUnit = classificationCsv(sampleEval, mixedUsernames, {
+    format: 'stats',
+    projectId: PROJECT_1_ID.toUpperCase(),
+    validProjectIds: new Set([PROJECT_1_ID.toUpperCase()]),
+    requireValidProject: true
+  });
+  assert.equal(upperUnit.csv, lowerUnit.csv);
+  assert.deepEqual(upperUnit.rows, [['scan.png', 'Viêm', IMG_1_ID, 1, 1, 100, 'x']]);
+
+  // HTTP check: project CSV (stats & legacy)
+  for (const suffix of ['', '?format=legacy']) {
+    const lowerRes = await get(`/export/${PROJECT_1_ID.toLowerCase()}${suffix}`);
+    const upperRes = await get(`/export/${PROJECT_1_ID.toUpperCase()}${suffix}`);
+    assert.equal(lowerRes.status, 200);
+    assert.equal(upperRes.status, 200);
+    assert.equal(upperRes.headers.get('content-disposition'), lowerRes.headers.get('content-disposition'));
+    const lowerBytes = Buffer.from(await lowerRes.arrayBuffer());
+    const upperBytes = Buffer.from(await upperRes.arrayBuffer());
+    assert.deepEqual([...lowerBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+    assert.deepEqual(upperBytes, lowerBytes);
+  }
+
+  // HTTP check: user CSV & user statistics
+  const lowerUserCsv = await get(`/export/user/${AN_ID.toLowerCase()}`);
+  const upperUserCsv = await get(`/export/user/${AN_ID.toUpperCase()}`);
+  assert.equal(lowerUserCsv.status, 200);
+  assert.equal(upperUserCsv.status, 200);
+  assert.deepEqual(
+    Buffer.from(await upperUserCsv.arrayBuffer()),
+    Buffer.from(await lowerUserCsv.arrayBuffer())
+  );
+
+  const lowerUserStats = await (await get(`/statistics/user/${AN_ID.toLowerCase()}`)).json();
+  const upperUserStats = await (await get(`/statistics/user/${AN_ID.toUpperCase()}`)).json();
+  assert.deepEqual(upperUserStats, lowerUserStats);
+
+  // Invalid userId returns 400 on /statistics/user/:userId
+  const badUserStats = await get('/statistics/user/not-an-objectid');
+  assert.equal(badUserStats.status, 400);
 });
