@@ -133,7 +133,7 @@ $env:LABELWEB_DEVICE = "gpu"
 docker compose up --build
 ```
 
-On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. The internal `/health` endpoint reports the selected devices in `gpu.torch_device` and `medsam.device`.
+On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. By default, MedSAM runs with `MEDSAM_PRECISION=mixed` (GPU: FP16 Image Encoder, FP32 Prompt Encoder & Mask Decoder; CPU automatically falls back to FP32), stores its 32-image LRU embedding cache in CPU RAM (`MEDSAM_EMBEDDING_CACHE_DEVICE=cpu`), enables the bit-exact grayscale SciPy resize fastpath (`MEDSAM_GRAYSCALE_FASTPATH=true`), and uses a decoupled CPU/GPU priority queue (`MEDSAM_PREPROCESS_CONCURRENCY=2`, `MEDSAM_QUEUE_STARVATION_LIMIT=4`, `MEDSAM_GPU_STARVATION_LIMIT=4`, strictly 1 active GPU task). You can override these in the root `.env` or shell environment (precedence: shell env > root `.env` > `backend/.env` — Compose `environment` overrides `env_file`). The internal `/health` endpoint reports the active configuration in `gpu.torch_device`, `medsam.device`, `medsam.precision`, `medsam.requested_precision`, and `medsam.cache_device`.
 
 On first startup, `ai-service` automatically downloads `medsam_vit_b.pth` from Zenodo into the persistent `medsam_models` Docker volume (`/models`) and verifies its SHA-256 checksum. Existing valid weights mounted from `./ai-service/models/medsam_vit_b.pth` (`/legacy-models`) are reused and copied into the volume without re-downloading. If downloading fails, only MedSAM is marked `disabled` and all other features continue working. See [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) for optional `MEDSAM_*` environment variables.
 
@@ -143,7 +143,7 @@ After the containers start, open:
 | ----------------------- | ---------------------------- |
 | Web application         | http://localhost             |
 | Backend API             | http://localhost:5000/api    |
-| AI service health check | http://localhost:5001/health |
+| AI service health check | `http://localhost:5000/api/health` (`dependencies.aiService`; port `5001` is internal to the Docker network) |
 | MinIO console           | http://localhost:9001        |
 | MongoDB host port       | `localhost:27019`            |
 
@@ -421,7 +421,7 @@ docker compose -f docker-compose.prod.yml logs --tail=50
 * **Backend exits at startup:** Ensure `backend/.env` exists and `JWT_SECRET` contains at least 32 characters.
 * If MongoDB authentication fails, check that `MONGO_URI` uses the credentials configured when the database was initialized.
 * **Image or model storage fails:** Ensure the backend, AI service, and MinIO use matching access keys and bucket names.
-* **AI prediction is unavailable:** Load the model from Model Management and check http://localhost:5001/health.
+* **AI prediction is unavailable:** Load the model from Model Management and check `http://localhost:5000/api/health` (`dependencies.aiService`). Port `5001` of `ai-service` is internal to the Docker network and is not published to the host; to query it directly inside the container, run `docker compose exec ai-service python -c "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:5001/health', headers={'X-AI-Service-Token': os.getenv('AI_SERVICE_TOKEN', '').strip()}); print(urllib.request.urlopen(req, timeout=4).read().decode())"`.
 * **Frontend changes do not appear:** Rebuild it with `docker compose up -d --build frontend`.
 
 ## Acknowledgements

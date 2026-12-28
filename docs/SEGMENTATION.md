@@ -97,9 +97,24 @@ Khi khởi động lần đầu, `ai-service` tự động kiểm tra trọng s�
 - Nếu tải hoặc kiểm tra thất bại, chỉ MedSAM được chuyển sang trạng thái `disabled` kèm log rõ ràng; Classification và các chức năng khác vẫn hoạt động bình thường.
 - Trọng số không được đóng gói vào Docker image và luôn được bỏ qua khi commit lên Git. Có thể tắt tự tải hoặc đổi nguồn/timeout/retry bằng các biến `MEDSAM_AUTO_DOWNLOAD`, `MEDSAM_DOWNLOAD_URL`, `MEDSAM_EXPECTED_SHA256`, `MEDSAM_DOWNLOAD_TIMEOUT_SECONDS`, `MEDSAM_DOWNLOAD_RETRIES` trong `.env`.
 
-Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. API health báo trạng thái nạp và thiết bị của MedSAM qua `medsam.device`. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
+Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
 
-MedSAM lưu đặc trưng của tối đa 32 ảnh trên thiết bị chạy mô hình, dùng chung giữa các người gán trong cùng tiến trình. Khi đầy, cache loại ảnh lâu nhất chưa được dùng lại (LRU). Dịch vụ vẫn đọc ảnh và kiểm tra kích thước cùng mã SHA-256 của các pixel RGB trước khi dùng lại đặc trưng. Mỗi Box mới được giải mã riêng. Khởi động lại dịch vụ sẽ xóa cache. Với ViT-B ở FP32, 32 tensor đặc trưng chiếm khoảng 128 MiB, chưa tính trọng số và bộ nhớ tạm.
+Cấu hình mặc định của MedSAM sử dụng **Mixed Precision + CPU RAM Cache**:
+
+- `MEDSAM_PRECISION=mixed` *(mặc định)*: trên GPU, **Image Encoder** chạy FP16 để giảm VRAM và tăng tốc, còn **Prompt Encoder** và **Mask Decoder** giữ nguyên FP32 để bảo toàn độ ổn định số học. Trên CPU, dịch vụ tự động sử dụng FP32 (`medsam.requested_precision` vẫn hiển thị giá trị được yêu cầu, `medsam.precision` hiển thị `"fp32"`).
+- `MEDSAM_EMBEDDING_CACHE_DEVICE=cpu` *(mặc định)*: lưu LRU cache tối đa 32 ảnh embedding trên CPU RAM thay vì VRAM GPU (khoảng **64 MiB** ở `mixed`/`fp16`, hoặc **128 MiB** ở `fp32`), dùng chung giữa các người gán trong cùng tiến trình. Khi đầy, cache loại ảnh lâu nhất chưa được dùng lại (LRU). Dịch vụ vẫn đọc ảnh và kiểm tra kích thước cùng mã SHA-256 của các pixel RGB trước khi dùng lại đặc trưng. Mỗi Box mới được giải mã riêng. Khởi động lại dịch vụ sẽ xóa cache.
+- Pipeline tách **CPU preprocessing** và **GPU inference** (duy nhất 1 tác vụ GPU tại một thời điểm) với hàng đợi ưu tiên 3 mức (`cached segment` > `cold segment` > `precompute` nền, FIFO trong cùng mức):
+  - `MEDSAM_GRAYSCALE_FASTPATH=true` *(ai-service, mặc định)*: tăng tốc resize SciPy trên ảnh grayscale lớn tuyệt đối (`R == G == B`) mà vẫn giữ kết quả khớp từng bit.
+  - `MEDSAM_PREPROCESS_CONCURRENCY=2` *(backend & ai-service, mặc định `2`, phạm vi `1..4`)*: giới hạn số ảnh mới tải/resize song song trên CPU để tránh quá tải RAM; trên máy RAM ≤ 8 GB có thể đặt về `1`.
+  - `MEDSAM_QUEUE_STARVATION_LIMIT=4` *(backend)* và `MEDSAM_GPU_STARVATION_LIMIT=4` *(ai-service)*: ngưỡng bỏ qua tối đa trước khi nâng ưu tiên tác vụ chờ lâu hơn để chống starvation.
+  - Khi người dùng khoanh Box đúng ảnh đang chạy `precompute`, backend cho phép yêu cầu `/segment` tham gia ngay (`joining lane`) để AI Service nâng ưu tiên GPU ticket từ `precompute (2)` → `cold segment (1)`, chỉ encode 1 lần và không chặn làn ảnh đã cache.
+- Có thể chuyển lại cấu hình khác bất kỳ lúc nào qua biến môi trường: `MEDSAM_PRECISION=fp32` (FP32 toàn bộ), `MEDSAM_PRECISION=fp16` (Full FP16), hoặc `MEDSAM_EMBEDDING_CACHE_DEVICE=gpu` (giữ cache trên VRAM khi chạy GPU).
+- **Thứ tự ưu tiên biến môi trường (cao → thấp):**
+  1. Biến môi trường của shell khi chạy `docker compose` (ví dụ `MEDSAM_PRECISION=fp32 docker compose -f docker-compose.prod.yml up -d`).
+  2. File `.env` ở thư mục gốc repo (được Compose thay thế vào `services.ai-service.environment` và `services.backend.environment`).
+  3. File `backend/.env` (`env_file`). Vì mục `environment` trong `docker-compose.yml` và `docker-compose.prod.yml` ghi đè `env_file`, hãy đặt các biến `MEDSAM_*` trong **`.env` gốc hoặc biến môi trường shell**, không đặt trong `backend/.env`.
+  4. Giá trị mặc định khi không khai báo hoặc để rỗng — do đó file `.env` cũ trên server lab chưa có các biến này vẫn tương thích bình thường và tự động nhận cấu hình mặc định mới.
+- Endpoint nội bộ `/health` (và `dependencies.aiService` của `/api/health`) cùng log khởi động báo rõ trạng thái và cấu hình thực tế qua `medsam.device`, `medsam.precision`, `medsam.requested_precision`, và `medsam.cache_device`.
 
 Build bằng docker compose build ai-service backend frontend, sau đó docker compose up -d --no-build. Bản triển khai này thay SLIC bằng MedSAM và sử dụng 5 container.
 

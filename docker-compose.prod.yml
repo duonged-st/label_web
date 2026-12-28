@@ -44,6 +44,8 @@ services:
       - ./backend/.env
     environment:
       AI_SERVICE_URL: http://ai-service:5001
+      MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
+      MEDSAM_QUEUE_STARVATION_LIMIT: ${MEDSAM_QUEUE_STARVATION_LIMIT:-4}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (Number(process.env.PORT) || 5000) + '/api/health').then(r => process.exit((r.ok || r.status === 401 || r.status === 404) ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
@@ -90,6 +92,11 @@ services:
       MEDSAM_EXPECTED_SHA256: ${MEDSAM_EXPECTED_SHA256:-34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74}
       MEDSAM_DOWNLOAD_TIMEOUT_SECONDS: ${MEDSAM_DOWNLOAD_TIMEOUT_SECONDS:-60}
       MEDSAM_DOWNLOAD_RETRIES: ${MEDSAM_DOWNLOAD_RETRIES:-3}
+      MEDSAM_PRECISION: ${MEDSAM_PRECISION:-mixed}
+      MEDSAM_EMBEDDING_CACHE_DEVICE: ${MEDSAM_EMBEDDING_CACHE_DEVICE:-cpu}
+      MEDSAM_GRAYSCALE_FASTPATH: ${MEDSAM_GRAYSCALE_FASTPATH:-true}
+      MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
+      MEDSAM_GPU_STARVATION_LIMIT: ${MEDSAM_GPU_STARVATION_LIMIT:-4}
     volumes:
       - medsam_models:/models
       - ./ai-service/models:/legacy-models:ro
