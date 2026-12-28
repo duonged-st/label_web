@@ -4,7 +4,7 @@ const Image = require('../../models/Image');
 const Project = require('../../models/Project');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { buildClassCatalog } = require('../../utils/segmentationValidation');
-const { hasProjectAccess, normalizeRole } = require('../../middleware/authmiddleware');
+const { getEffectiveProjectAccess, normalizeRole } = require('../../utils/projectAccess');
 
 const fail = (status, message, extra = null) => {
   const err = Object.assign(new Error(message), { status });
@@ -21,11 +21,11 @@ const requireReviewer = (user) => {
 
 const projectAccess = async (user, projectId) => {
   if (!user) fail(401, 'Vui lòng đăng nhập.');
-  if (normalizeRole(user.role) !== 'admin' && !hasProjectAccess(user, projectId)) {
+  const project = await Project.findById(projectId, '+splitPending');
+  if (!project) fail(404, 'Không tìm thấy dataset.');
+  if (normalizeRole(user.role) !== 'admin' && !getEffectiveProjectAccess(user, project).hasAccess) {
     fail(403, 'Bạn không có quyền truy cập dataset này.');
   }
-  const project = await Project.findById(projectId);
-  if (!project) fail(404, 'Không tìm thấy dataset.');
   return project;
 };
 
@@ -48,7 +48,7 @@ async function reviewImage(user, imageId, onActivityImage = null) {
     .select('+segmentationReview')
     .lean();
   if (!image) fail(404, 'Ảnh không tồn tại hoặc đang được xóa.');
-  if (user.role !== 'admin') {
+  if (normalizeRole(user.role) !== 'admin') {
     const project = await projectAccess(user, image.projectId);
     if (!(await canUserAccessImage(user, project, image))) {
       fail(403, 'Ảnh nằm ngoài phần được giao duyệt.');

@@ -1,6 +1,11 @@
 const Image = require('../models/Image');
 const Project = require('../models/Project');
-const { getImagePartMap, getProjectPermissionEntry, normalizeRole } = require('./projectAccess');
+const {
+  normalizeId,
+  getImagePartMap,
+  getProjectPartIds,
+  getEffectiveProjectAccess
+} = require('./projectAccess');
 
 const imageFields = '_id partId uploadDate createdAt';
 
@@ -53,18 +58,100 @@ const reassignProjectImageParts = async (project, plan) => {
   project.partSequence = lastPartNumber;
 };
 
-const canUserAccessImage = async (user, project, image) => {
-  if (normalizeRole(user?.role) === 'admin') return true;
-  const permission = getProjectPermissionEntry(user, project?._id);
-  if (!Array.isArray(permission?.partIds) || permission.partIds.length === 0) return false;
+// Read-only in-memory part resolution (never writes to Image or Project).
+const resolveProjectImagePartIds = async (project, candidateImages = null) => {
+  const result = new Map();
+  if (!project?._id) return result;
+
+  if (Array.isArray(candidateImages) && candidateImages.every((image) => Boolean(image?.partId))) {
+    for (const image of candidateImages) {
+      const id = normalizeId(image._id);
+      if (id) result.set(id, String(image.partId));
+    }
+    return result;
+  }
+
+  const allProjectImages = await Image.find({ projectId: project._id }).select(imageFields).lean();
+  const { map } = getImagePartMap(allProjectImages, project.splitRatios, project.splitPercent, project.imagesPerPart);
+  for (const image of allProjectImages) {
+    const id = normalizeId(image._id);
+    const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
+    if (id && partId) result.set(id, partId);
+  }
+  return result;
+};
+
+// Read-only in-memory valid part ID computation for a project's current images.
+const getProjectValidPartIds = (project, images) => {
+  const list = Array.isArray(images) ? images : [];
+  if (list.length === 0) return ['1'];
+
+  const hasMissingPart = list.some((image) => !image?.partId);
+  if (hasMissingPart) {
+    const { map } = getImagePartMap(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+    const ids = new Set();
+    for (const image of list) {
+      const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
+      if (partId) ids.add(partId);
+    }
+    const sorted = [...ids].sort((a, b) => Number(a) - Number(b));
+    return sorted.length > 0 ? sorted : ['1'];
+  }
+
+  const partIds = getProjectPartIds(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+  return partIds.length > 0 ? partIds : ['1'];
+};
+
+const canUserAccessImage = async (user, project, image, precomputedPartMap = null) => {
+  const access = getEffectiveProjectAccess(user, project);
+  if (!access.hasAccess) return false;
+  if (access.allParts) return true;
 
   let partId = image?.partId ? String(image.partId) : '';
   if (!partId) {
-    const images = await Image.find({ projectId: project._id }).select(imageFields).lean();
-    const { map } = getImagePartMap(images, project.splitRatios, project.splitPercent, project.imagesPerPart);
-    partId = String(map.get(String(image._id))?.partId || '');
+    if (precomputedPartMap instanceof Map) {
+      partId = precomputedPartMap.get(normalizeId(image?._id)) || '';
+    } else {
+      const partMap = await resolveProjectImagePartIds(project, image ? [image] : []);
+      partId = partMap.get(normalizeId(image?._id)) || '';
+    }
   }
-  return permission.partIds.some((allowedPartId) => String(allowedPartId) === partId);
+  return Boolean(partId) && access.partIds.includes(partId);
 };
 
-module.exports = { ensureProjectImageParts, planProjectImageParts, reassignProjectImageParts, canUserAccessImage };
+const filterAccessibleImagesForProject = async (user, project, images) => {
+  const access = getEffectiveProjectAccess(user, project);
+  if (!access.hasAccess || !Array.isArray(images) || images.length === 0) return [];
+  if (access.allParts) return images;
+
+  const partMap = await resolveProjectImagePartIds(project, images);
+  return images.filter((image) => {
+    const partId = image?.partId ? String(image.partId) : (partMap.get(normalizeId(image?._id)) || '');
+    return Boolean(partId) && access.partIds.includes(partId);
+  });
+};
+
+// Read-only in-memory part counts per project, reusing getImagePartMap (zero DB writes).
+const computeProjectPartCounts = (project, images) => {
+  const counts = {};
+  if (!Array.isArray(images) || images.length === 0) return counts;
+
+  const { map } = getImagePartMap(images, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+  for (const image of images) {
+    const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
+    if (!partId) continue;
+    counts[partId] = (counts[partId] || 0) + 1;
+  }
+  return counts;
+};
+
+module.exports = {
+  ensureProjectImageParts,
+  planProjectImageParts,
+  reassignProjectImageParts,
+  resolveProjectImagePartIds,
+  getProjectValidPartIds,
+  computeProjectPartCounts,
+  canUserAccessImage,
+  filterAccessibleImagesForProject
+};

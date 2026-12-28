@@ -1,24 +1,38 @@
 const mongoose = require('mongoose');
 const { ANNOTATION_STATES } = require('../../utils/segmentationState');
+const {
+  normalizeId,
+  getAccessibleProjectIds,
+  getEffectiveProjectAccess
+} = require('../../utils/projectAccess');
 
 const toObjectId = (value) => (
   value instanceof mongoose.Types.ObjectId ? value : new mongoose.Types.ObjectId(String(value))
 );
 
-const buildUserImageAccessClauses = (user, requestedProjectId = null) => {
-  const projectPermissions = Array.isArray(user?.projectPermissions) ? user.projectPermissions : [];
+const buildUserImageAccessClauses = (
+  user,
+  requestedProjectId = null,
+  projectsById = null,
+  { includeNullPart = false } = {}
+) => {
+  const candidateIds = requestedProjectId
+    ? [normalizeId(requestedProjectId)].filter(Boolean)
+    : getAccessibleProjectIds(user);
   const clauses = [];
 
-  for (const entry of projectPermissions) {
-    if (!entry?.projectId) continue;
-    const pid = String(entry.projectId);
-    if (requestedProjectId && pid !== String(requestedProjectId)) continue;
-    if (!Array.isArray(entry.partIds) || entry.partIds.length === 0) continue;
-    const normalizedPartIds = Array.from(new Set(entry.partIds.map((partId) => String(partId)).filter(Boolean)));
-    if (normalizedPartIds.length === 0) continue;
+  for (const pid of candidateIds) {
+    const project = projectsById instanceof Map ? projectsById.get(pid) : null;
+    const access = getEffectiveProjectAccess(user, project || pid);
+    if (!access.hasAccess) continue;
+    if (access.allParts) {
+      clauses.push({ projectId: toObjectId(pid) });
+      continue;
+    }
+    if (access.partIds.length === 0) continue;
     clauses.push({
       projectId: toObjectId(pid),
-      partId: { $in: normalizedPartIds }
+      partId: { $in: includeNullPart ? [...access.partIds, null] : access.partIds }
     });
   }
 

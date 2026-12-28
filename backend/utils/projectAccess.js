@@ -1,11 +1,26 @@
 const normalizeRole = (role) => String(role || 'user').toLowerCase();
 
-const normalizeId = (value) => String(value || '');
+const OBJECT_ID_HEX_REGEX = /^[a-f0-9]{24}$/i;
+
+const normalizeId = (value) => {
+  if (!value) return '';
+  const raw = typeof value === 'object' && value._id !== undefined ? value._id : value;
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  return OBJECT_ID_HEX_REGEX.test(text) ? text.toLowerCase() : text;
+};
+
+const normalizePartIds = (partIds) => Array.from(new Set(
+  (Array.isArray(partIds) ? partIds : [])
+    .map((partId) => String(partId ?? '').trim())
+    .filter(Boolean)
+));
 
 const getProjectPermissionEntry = (user, projectId) => {
-  if (!user || !projectId) return null;
+  const normalizedProjectId = normalizeId(projectId);
+  if (!user || !normalizedProjectId) return null;
   const projectPermissions = Array.isArray(user.projectPermissions) ? user.projectPermissions : [];
-  return projectPermissions.find((entry) => normalizeId(entry.projectId) === normalizeId(projectId)) || null;
+  return projectPermissions.find((entry) => normalizeId(entry?.projectId) === normalizedProjectId) || null;
 };
 
 const getAccessibleProjectIds = (user) => {
@@ -13,11 +28,15 @@ const getAccessibleProjectIds = (user) => {
   const projectPermissions = Array.isArray(user?.projectPermissions) ? user.projectPermissions : [];
   const ids = new Set();
 
-  allowedProjects.forEach((projectId) => ids.add(normalizeId(projectId)));
+  allowedProjects.forEach((projectId) => {
+    const id = normalizeId(projectId);
+    if (id) ids.add(id);
+  });
   projectPermissions.forEach((entry) => {
     if (entry?.projectId) {
       const id = normalizeId(entry.projectId);
-      if (Array.isArray(entry.partIds) && entry.partIds.length > 0) ids.add(id);
+      if (!id) return;
+      if (normalizePartIds(entry.partIds).length > 0) ids.add(id);
       else ids.delete(id);
     }
   });
@@ -25,15 +44,77 @@ const getAccessibleProjectIds = (user) => {
   return Array.from(ids).filter(Boolean);
 };
 
-const hasProjectAccess = (user, projectId) => {
-  if (!user || !projectId) return false;
-  if (normalizeRole(user.role) === 'admin') return true;
+const isProjectObject = (value) => Boolean(
+  value && typeof value === 'object' && value._id !== undefined &&
+  (
+    'splitRatios' in value ||
+    'splitPercent' in value ||
+    'imagesPerPart' in value ||
+    'partSequence' in value ||
+    'splitPending' in value
+  )
+);
+
+const isSinglePartProject = (project) => {
+  if (!project || project.splitPending) return false;
+  const imagesPerPart = Number(project.imagesPerPart);
+  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
+  const ratios = normalizeSplitRatios(project.splitRatios, project.splitPercent);
+  return ratios.length === 1 && ratios[0] === 100 && Number(project.partSequence || 0) <= 1;
+};
+
+const getEffectiveProjectAccess = (user, projectOrId) => {
+  const project = projectOrId && typeof projectOrId === 'object' && projectOrId._id !== undefined
+    ? projectOrId
+    : null;
+  const projectId = normalizeId(projectOrId);
+
+  if (!user || !projectId) {
+    return { hasAccess: false, allParts: false, partIds: [], source: 'none' };
+  }
+
+  if (normalizeRole(user.role) === 'admin') {
+    return { hasAccess: true, allParts: true, partIds: [], source: 'admin' };
+  }
 
   const permissionEntry = getProjectPermissionEntry(user, projectId);
-  if (permissionEntry) return Array.isArray(permissionEntry.partIds) && permissionEntry.partIds.length > 0;
+  if (permissionEntry) {
+    const partIds = normalizePartIds(permissionEntry.partIds);
+    return {
+      hasAccess: partIds.length > 0,
+      allParts: false,
+      partIds,
+      source: partIds.length > 0 ? 'projectPermissions' : 'empty_permission'
+    };
+  }
 
   const allowedProjects = Array.isArray(user.allowedProjects) ? user.allowedProjects : [];
-  if (allowedProjects.some((allowedProjectId) => normalizeId(allowedProjectId) === normalizeId(projectId))) {
+  if (allowedProjects.some((allowedProjectId) => normalizeId(allowedProjectId) === projectId)) {
+    if (project && isSinglePartProject(project)) {
+      return { hasAccess: true, allParts: false, partIds: ['1'], source: 'legacy_single_part' };
+    }
+    return { hasAccess: false, allParts: false, partIds: [], source: 'legacy_unscoped_denied' };
+  }
+
+  return { hasAccess: false, allParts: false, partIds: [], source: 'none' };
+};
+
+const hasProjectAccess = (user, projectOrId) => {
+  if (!user || !projectOrId) return false;
+  if (normalizeRole(user.role) === 'admin') return true;
+
+  if (isProjectObject(projectOrId)) {
+    return getEffectiveProjectAccess(user, projectOrId).hasAccess;
+  }
+
+  const projectId = normalizeId(projectOrId);
+  if (!projectId) return false;
+
+  const permissionEntry = getProjectPermissionEntry(user, projectId);
+  if (permissionEntry) return normalizePartIds(permissionEntry.partIds).length > 0;
+
+  const allowedProjects = Array.isArray(user.allowedProjects) ? user.allowedProjects : [];
+  if (allowedProjects.some((allowedProjectId) => normalizeId(allowedProjectId) === projectId)) {
     return true;
   }
 
@@ -198,6 +279,9 @@ const assignNewImagePartIds = (project, images, count) => {
 
 module.exports = {
   normalizeRole,
+  normalizeId,
+  isSinglePartProject,
+  getEffectiveProjectAccess,
   hasProjectAccess,
   getProjectPermissionEntry,
   getAccessibleProjectIds,

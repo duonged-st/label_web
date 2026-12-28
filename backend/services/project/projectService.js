@@ -1,7 +1,17 @@
 const mongoose = require('mongoose');
 const { normalizeRole } = require('../../middleware/authmiddleware');
-const { getAccessibleProjectIds, getProjectPartIds } = require('../../utils/projectAccess');
-const { ensureProjectImageParts, planProjectImageParts, reassignProjectImageParts } = require('../../utils/imageParts');
+const {
+  normalizeId,
+  getAccessibleProjectIds,
+  getEffectiveProjectAccess,
+  getProjectPartIds
+} = require('../../utils/projectAccess');
+const {
+  ensureProjectImageParts,
+  planProjectImageParts,
+  reassignProjectImageParts,
+  computeProjectPartCounts
+} = require('../../utils/imageParts');
 const { deleteProjectImagesInBatches } = require('../../utils/imageDeletion');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { buildClassCatalog } = require('../../utils/segmentationValidation');
@@ -59,24 +69,45 @@ async function listProjects(user) {
     ? {}
     : { _id: { $in: getAccessibleProjectIds(user) } };
 
-  const projects = await projectRepository.listProjectsByQuery(query);
+  const projects = await projectRepository.listProjectsByQuery(query, role === 'admin' ? null : '+splitPending');
   if (role === 'admin') {
     const projectIds = projects.map((project) => project._id);
-    const legacyIds = await projectRepository.findLegacyProjectIdsForProjects(projectIds);
-    const legacyIdSet = new Set(legacyIds.map(String));
-    await Promise.all(
-      projects.filter((project) => legacyIdSet.has(String(project._id))).map(ensureProjectImageParts)
-    );
-    const partCounts = await projectRepository.getProjectImagePartCounts(projectIds);
+    const partCounts = projectIds.length > 0
+      ? await projectRepository.getProjectImagePartCounts(projectIds)
+      : [];
     const countsByProject = new Map();
+    const legacyProjectIds = new Set();
+
     partCounts.forEach(({ _id, count }) => {
-      const id = String(_id.projectId);
+      const id = normalizeId(_id.projectId);
+      if (_id.partId == null || _id.partId === '') {
+        legacyProjectIds.add(id);
+        return;
+      }
       if (!countsByProject.has(id)) countsByProject.set(id, {});
       countsByProject.get(id)[String(_id.partId)] = count;
     });
 
+    if (legacyProjectIds.size > 0) {
+      // Single batched read for all legacy projects — no N+1 queries and zero DB writes.
+      const legacyImages = await projectRepository.findProjectImagesForPartComputation(
+        Array.from(legacyProjectIds)
+      );
+      const groupedImages = new Map();
+      for (const image of legacyImages) {
+        const pid = normalizeId(image.projectId);
+        if (!groupedImages.has(pid)) groupedImages.set(pid, []);
+        groupedImages.get(pid).push(image);
+      }
+      for (const project of projects) {
+        const pid = normalizeId(project._id);
+        if (!legacyProjectIds.has(pid)) continue;
+        countsByProject.set(pid, computeProjectPartCounts(project, groupedImages.get(pid) || []));
+      }
+    }
+
     return projects.map((project) => {
-      const counts = countsByProject.get(String(project._id)) || {};
+      const counts = countsByProject.get(normalizeId(project._id)) || {};
       return {
         ...project.toObject(),
         minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters),
@@ -86,16 +117,16 @@ async function listProjects(user) {
     });
   }
 
-  const permissionMap = new Map(
-    (user?.projectPermissions || []).map((entry) => [String(entry.projectId), entry])
-  );
-  return projects.filter((project) => {
-    const permissionEntry = permissionMap.get(String(project._id));
-    return Boolean(permissionEntry && Array.isArray(permissionEntry.partIds) && permissionEntry.partIds.length > 0);
-  }).map((project) => ({
-    ...project.toObject(),
-    minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters)
-  }));
+  return projects
+    .filter((project) => getEffectiveProjectAccess(user, project).hasAccess)
+    .map((project) => {
+      const plain = project.toObject();
+      delete plain.splitPending;
+      return {
+        ...plain,
+        minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters)
+      };
+    });
 }
 
 const buildProjectRollbackPatch = (currentDoc, nextBody) => {

@@ -1,8 +1,8 @@
 const AiModel = require('../../models/AiModel');
 const Project = require('../../models/Project');
 const Image = require('../../models/Image');
-const { normalizeRole, getProjectPermissionEntry } = require('../../middleware/authmiddleware');
-const { getAccessibleProjectIds } = require('../../utils/projectAccess');
+const { normalizeRole } = require('../../middleware/authmiddleware');
+const { getAccessibleProjectIds, getEffectiveProjectAccess } = require('../../utils/projectAccess');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { getImageObjectName } = require('../../utils/imageFile');
 const { callAiService } = require('./aiServiceClient');
@@ -78,11 +78,10 @@ async function getAiModelStatus(modelId, user) {
     const accessibleProjects = await Project.find({
       aiModelId: aiModel._id,
       _id: { $in: getAccessibleProjectIds(user) }
-    }).select('_id');
-    const hasAssignedPart = accessibleProjects.some((project) => {
-      const permission = getProjectPermissionEntry(user, project._id);
-      return Array.isArray(permission?.partIds) && permission.partIds.length > 0;
-    });
+    }).select('_id splitPercent splitRatios imagesPerPart partSequence +splitPending');
+    const hasAssignedPart = accessibleProjects.some((project) =>
+      getEffectiveProjectAccess(user, project).hasAccess
+    );
     if (!hasAssignedPart) {
       throw createHttpError(403, 'Bạn không có quyền xem model này.', {
         body: { loaded: false, message: 'Bạn không có quyền xem model này.' }
@@ -204,7 +203,7 @@ async function predictWithAiModel(modelId, imageId, user) {
   }
 
   const project = await Project.findOne({ _id: image.projectId, aiModelId: aiModel._id })
-    .select('labels splitPercent splitRatios imagesPerPart');
+    .select('labels splitPercent splitRatios imagesPerPart partSequence +splitPending');
   if (!project) {
     throw createHttpError(403, 'Model không được gán cho dự án của ảnh này.');
   }

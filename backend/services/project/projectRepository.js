@@ -26,9 +26,13 @@ const createProjectDoc = async (projectData) => {
   return newProject;
 };
 
-const listProjectsByQuery = (query) => Project.find(query)
-  .populate('aiModelId', AI_MODEL_POPULATE_FIELDS)
-  .sort({ createdAt: -1 });
+const listProjectsByQuery = (query, selectFields = null) => {
+  let pending = Project.find(query);
+  if (selectFields) pending = pending.select(selectFields);
+  return pending
+    .populate('aiModelId', AI_MODEL_POPULATE_FIELDS)
+    .sort({ createdAt: -1 });
+};
 
 const findLegacyProjectIdsForProjects = (projectIds) => Image.distinct('projectId', {
   projectId: { $in: projectIds },
@@ -39,6 +43,10 @@ const getProjectImagePartCounts = (projectIds) => Image.aggregate([
   { $match: { projectId: { $in: projectIds } } },
   { $group: { _id: { projectId: '$projectId', partId: '$partId' }, count: { $sum: 1 } } }
 ]);
+
+const findProjectImagesForPartComputation = (projectIds) => Image.find({
+  projectId: { $in: projectIds }
+}).select('_id projectId partId uploadDate createdAt').lean();
 
 const countProjectImages = (projectId) => Image.countDocuments({ projectId });
 
@@ -308,6 +316,7 @@ module.exports = {
   listProjectsByQuery,
   getProjectImagePartCounts,
   findLegacyProjectIdsForProjects,
+  findProjectImagesForPartComputation,
   countProjectImages,
   findProjectImageParts,
   updateProjectById,

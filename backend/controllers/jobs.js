@@ -7,11 +7,17 @@ const Project = require('../models/Project');
 const Evaluation = require('../models/Evaluation');
 const Segmentation = require('../models/Segmentation');
 const { verifyAdmin } = require('../middleware/authmiddleware');
-const { getAccessibleProjectIds } = require('../utils/projectAccess');
+const {
+  normalizeId,
+  normalizeRole,
+  getAccessibleProjectIds,
+  getEffectiveProjectAccess
+} = require('../utils/projectAccess');
+const { resolveProjectImagePartIds } = require('../utils/imageParts');
 const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
 const { resolveAnnotationState } = require('../utils/segmentationState');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
-const { coversImages, allowedPartIds, progressFor, transition, fail } = require('../utils/jobWorkflow');
+const { coversImages, progressFor, transition, fail } = require('../utils/jobWorkflow');
 
 const router = express.Router();
 const id = z.string().regex(/^[a-f0-9]{24}$/i).transform(value => value.toLowerCase());
@@ -36,42 +42,108 @@ const respond = handler => async (req, res) => {
   }
 };
 
-function scopeFor(actor) {
-  if (actor.role === 'admin') return {};
-  const parts = getAccessibleProjectIds(actor).map(projectId => ({
-    projectId, partId: { $in: allowedPartIds(actor, projectId) }
-  }));
-  return parts.length ? { $or: parts } : { _id: { $in: [] } };
+const PROJECT_ACCESS_SELECT = '_id splitRatios splitPercent imagesPerPart partSequence +splitPending';
+
+async function resolveLegacyPartIdsForImages(images, projectsById) {
+  const legacyProjectIds = new Set();
+  for (const image of images) {
+    if (!image?.partId) {
+      const pid = normalizeId(image?.projectId);
+      if (pid && projectsById.has(pid)) legacyProjectIds.add(pid);
+    }
+  }
+  if (legacyProjectIds.size === 0) return images;
+
+  const partMaps = new Map();
+  await Promise.all(
+    Array.from(legacyProjectIds).map(async (pid) => {
+      partMaps.set(pid, await resolveProjectImagePartIds(projectsById.get(pid)));
+    })
+  );
+
+  return images.map((image) => {
+    if (image?.partId) return image;
+    const partMap = partMaps.get(normalizeId(image?.projectId));
+    const resolvedPartId = partMap?.get(normalizeId(image._id)) || null;
+    return { ...image, partId: resolvedPartId };
+  });
 }
 
 router.get('/workspace', respond(async ({ user, query }) => {
-  const admin = user.role === 'admin';
+  const admin = normalizeRole(user.role) === 'admin';
   const projectScope = admin ? {} : { _id: { $in: getAccessibleProjectIds(user) } };
-  if (query.view === 'names') {
-    return { role: user.role, projects: await Project.find(projectScope).select('name').lean() };
+  const rawProjects = await Project.find(projectScope)
+    .select('name description labels splitRatios splitPercent imagesPerPart partSequence +splitPending')
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const accessByProjectId = new Map();
+  const accessibleProjects = [];
+  for (const project of rawProjects) {
+    const pid = normalizeId(project._id);
+    const access = getEffectiveProjectAccess(user, project);
+    if (!admin && !access.hasAccess) continue;
+    accessByProjectId.set(pid, access);
+    accessibleProjects.push(project);
   }
-  const [projects, images] = await Promise.all([
-    Project.find(projectScope)
-      .select('name description labels').sort({ createdAt: -1 }).lean(),
-    Image.find({ ...scopeFor(user), deletionPending: { $ne: true } }).select('_id projectId').lean()
-  ]);
+
+  if (query.view === 'names') {
+    return {
+      role: user.role,
+      projects: accessibleProjects.map(({ _id, name }) => ({ _id, name }))
+    };
+  }
+
+  let imageQuery;
+  if (admin) {
+    imageQuery = { deletionPending: { $ne: true } };
+  } else {
+    const clauses = accessibleProjects
+      .map((project) => {
+        const access = accessByProjectId.get(normalizeId(project._id));
+        if (!access || access.partIds.length === 0) return null;
+        return { projectId: project._id, partId: { $in: [...access.partIds, null] } };
+      })
+      .filter(Boolean);
+    imageQuery = clauses.length > 0
+      ? { $or: clauses, deletionPending: { $ne: true } }
+      : { _id: { $in: [] } };
+  }
+
+  const rawImages = await Image.find(imageQuery).select('_id projectId partId').lean();
+  let images = rawImages;
+  if (!admin && rawImages.length > 0) {
+    const projectsById = new Map(accessibleProjects.map((project) => [normalizeId(project._id), project]));
+    const resolvedImages = await resolveLegacyPartIdsForImages(rawImages, projectsById);
+    images = resolvedImages.filter((image) => {
+      const access = accessByProjectId.get(normalizeId(image.projectId));
+      return Boolean(access?.hasAccess && image.partId && access.partIds.includes(String(image.partId)));
+    });
+  }
+
   const scope = { imageId: { $in: images.map(item => item._id) } };
   if (!admin) scope.userId = user.userId;
   const [evaluations, summaries] = images.length ? await Promise.all([
     Evaluation.distinct('imageId', { ...scope, 'finalLabels.0': { $exists: true } }),
     resolveSegmentationSummaries(Segmentation, scope)
   ]) : [[], []];
-  const cls = new Set(evaluations.map(String));
-  const seg = new Set(summaries.filter(row => resolveAnnotationState(row) !== 'unannotated').map(row => String(row.imageId)));
-  const stats = new Map(projects.map(project => [String(project._id), {
-    ...project, total: 0, classification: 0, segmentation: 0
+  const cls = new Set(evaluations.map(normalizeId));
+  const seg = new Set(summaries.filter(row => resolveAnnotationState(row) !== 'unannotated').map(row => normalizeId(row.imageId)));
+  const stats = new Map(accessibleProjects.map(project => [normalizeId(project._id), {
+    _id: project._id,
+    name: project.name,
+    description: project.description,
+    labels: project.labels,
+    total: 0,
+    classification: 0,
+    segmentation: 0
   }]));
   for (const image of images) {
-    const item = stats.get(String(image.projectId));
+    const item = stats.get(normalizeId(image.projectId));
     if (!item) continue;
     item.total++;
-    if (cls.has(String(image._id))) item.classification++;
-    if (seg.has(String(image._id))) item.segmentation++;
+    if (cls.has(normalizeId(image._id))) item.classification++;
+    if (seg.has(normalizeId(image._id))) item.segmentation++;
   }
   return { projects: [...stats.values()], role: user.role };
 }));
@@ -81,15 +153,19 @@ router.post('/jobs', verifyAdmin, respond(async req => {
   if (input.assigneeId === input.reviewerId) fail(400, 'Người duyệt phải khác người gán nhãn.');
   return withProjectWriteLock(input.projectId, async () => {
     const [assignee, reviewer, project] = await Promise.all([
-      User.findById(input.assigneeId).select('role projectPermissions').lean(),
-      User.findById(input.reviewerId).select('role projectPermissions').lean(),
-      Project.exists({ _id: input.projectId })
+      User.findById(input.assigneeId).select('role allowedProjects projectPermissions').lean(),
+      User.findById(input.reviewerId).select('role allowedProjects projectPermissions').lean(),
+      Project.findById(input.projectId).select(PROJECT_ACCESS_SELECT).lean()
     ]);
-    if (!project || !assignee || !['admin', 'reviewer'].includes(reviewer?.role)) fail(400, 'Kiểm tra lại dự án và người được giao.');
+    if (!project || !assignee || !['admin', 'reviewer'].includes(normalizeRole(reviewer?.role))) fail(400, 'Kiểm tra lại dự án và người được giao.');
     const query = { projectId: input.projectId, deletionPending: { $ne: true } };
     if (input.imageIds) query._id = { $in: input.imageIds };
-    const images = await Image.find(query).select('projectId partId').sort({ _id: 1 }).lean();
-    const permitted = images.filter(image => [assignee, reviewer].every(person => coversImages(person, input.projectId, [image])));
+    const rawImages = await Image.find(query).select('projectId partId deletionPending').sort({ _id: 1 }).lean();
+    const resolvedImages = await resolveLegacyPartIdsForImages(
+      rawImages,
+      new Map([[normalizeId(project._id), project]])
+    );
+    const permitted = resolvedImages.filter(image => [assignee, reviewer].every(person => coversImages(person, project, [image])));
     if (input.imageIds && input.imageIds.length !== permitted.length) fail(400, 'Ảnh không thuộc dự án hoặc nằm ngoài quyền của người gán / duyệt.');
     if (!permitted.length) fail(400, 'Hai người chưa có ảnh chung trong phần được phân quyền.');
     const created = await AnnotationJob.create({ ...input, createdBy: req.user.userId, imageIds: permitted.map(item => item._id) });
@@ -104,17 +180,26 @@ async function describeJobs(jobs, actor) {
   if (!jobs.length) return [];
   const ids = jobs.flatMap(job => job.imageIds);
   const people = jobs.flatMap(job => [job.assigneeId, job.reviewerId]);
-  const [images, users] = await Promise.all([
-    Image.find({ _id: { $in: ids }, deletionPending: { $ne: true } }).select('projectId partId filename').lean(),
-    User.find({ _id: { $in: people } }).select('username role projectPermissions').lean()
+  const projectIds = Array.from(new Set(jobs.map(job => normalizeId(job.projectId)).filter(Boolean)));
+  const [rawImages, users, projects] = await Promise.all([
+    Image.find({ _id: { $in: ids }, deletionPending: { $ne: true } }).select('projectId partId filename deletionPending').lean(),
+    User.find({ _id: { $in: people } }).select('username role allowedProjects projectPermissions').lean(),
+    Project.find({ _id: { $in: projectIds } }).select(PROJECT_ACCESS_SELECT).lean()
   ]);
-  const byImage = new Map(images.map(image => [String(image._id), image]));
-  const byUser = new Map(users.map(user => [String(user._id), user]));
-  const visible = jobs.filter(job => actor.role === 'admin' ||
-    (String(actor.userId) === String(job.assigneeId) ||
-      (actor.role === 'reviewer' && String(actor.userId) === String(job.reviewerId))) &&
-      coversImages(actor, job.projectId, job.imageIds.map(id => byImage.get(String(id))).filter(Boolean)) &&
-      job.imageIds.every(id => byImage.has(String(id))));
+  const byProject = new Map(projects.map(project => [normalizeId(project._id), project]));
+  const images = await resolveLegacyPartIdsForImages(rawImages, byProject);
+  const byImage = new Map(images.map(image => [normalizeId(image._id), image]));
+  const byUser = new Map(users.map(user => [normalizeId(user._id), user]));
+  const actorRole = normalizeRole(actor.role);
+  const actorId = normalizeId(actor.userId);
+  const visible = jobs.filter(job => {
+    if (actorRole === 'admin') return true;
+    const projectOrId = byProject.get(normalizeId(job.projectId)) || job.projectId;
+    return (actorId === normalizeId(job.assigneeId) ||
+      (actorRole === 'reviewer' && actorId === normalizeId(job.reviewerId))) &&
+      job.imageIds.every(imgId => byImage.has(normalizeId(imgId))) &&
+      coversImages(actor, projectOrId, job.imageIds.map(imgId => byImage.get(normalizeId(imgId))).filter(Boolean));
+  });
   const scope = mode => {
     const batch = visible.filter(job => job.mode === mode);
     return { imageId: { $in: batch.flatMap(job => job.imageIds) }, userId: { $in: batch.map(job => job.assigneeId) } };
@@ -124,18 +209,19 @@ async function describeJobs(jobs, actor) {
     cls.imageId.$in.length ? Evaluation.find(cls).select('userId imageId finalLabels').lean() : [],
     seg.imageId.$in.length ? resolveSegmentationSummaries(Segmentation, seg) : []
   ]);
-  const lookup = entries => new Map(entries.map(item => [item.userId + ':' + item.imageId, item]));
+  const lookup = entries => new Map(entries.map(item => [normalizeId(item.userId) + ':' + normalizeId(item.imageId), item]));
   const records = { classification: lookup(labels), segmentation: lookup(masks) };
   return visible.map(job => {
-    const owner = byUser.get(String(job.assigneeId)), reviewer = byUser.get(String(job.reviewerId));
+    const owner = byUser.get(normalizeId(job.assigneeId)), reviewer = byUser.get(normalizeId(job.reviewerId));
+    const projectOrId = byProject.get(normalizeId(job.projectId)) || job.projectId;
     const results = records[job.mode];
-    const progress = progressFor(job, byImage, { get: id => results.get(job.assigneeId + ':' + id) });
-    const items = job.imageIds.map(id => byImage.get(String(id)));
-    const blocked = items.some(item => !item) || !['reviewer', 'admin'].includes(reviewer?.role) ||
-      !coversImages(owner, job.projectId, items) || !coversImages(reviewer, job.projectId, items);
-    const isOwner = String(actor.userId) === String(job.assigneeId);
-    const canReview = !isOwner && (actor.role === 'admin' || String(actor.userId) === String(job.reviewerId));
-    const assignedReviewer = String(actor.userId) === String(job.reviewerId);
+    const progress = progressFor(job, byImage, { get: imgId => results.get(normalizeId(job.assigneeId) + ':' + normalizeId(imgId)) });
+    const items = job.imageIds.map(imgId => byImage.get(normalizeId(imgId)));
+    const blocked = items.some(item => !item) || !['reviewer', 'admin'].includes(normalizeRole(reviewer?.role)) ||
+      !coversImages(owner, projectOrId, items) || !coversImages(reviewer, projectOrId, items);
+    const isOwner = actorId === normalizeId(job.assigneeId);
+    const canReview = !isOwner && (actorRole === 'admin' || actorId === normalizeId(job.reviewerId));
+    const assignedReviewer = actorId === normalizeId(job.reviewerId);
     return { job, progress, blocked, isOwner, canReview, assignedReviewer, assignee: owner?.username, reviewer: reviewer?.username };
   });
 }

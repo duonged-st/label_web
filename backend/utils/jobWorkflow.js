@@ -1,16 +1,19 @@
 const { createHash } = require('node:crypto');
 const { resolveAnnotationState } = require('./segmentationState');
-const { getProjectPermissionEntry } = require('./projectAccess');
+const { normalizeId, getEffectiveProjectAccess } = require('./projectAccess');
 
-function allowedPartIds(user, projectId) {
-  return getProjectPermissionEntry(user, projectId)?.partIds?.map(String) || [];
+function allowedPartIds(user, projectOrId) {
+  return getEffectiveProjectAccess(user, projectOrId).partIds;
 }
 
-function coversImages(user, projectId, images) {
-  if (!user || !images.length) return false;
-  const parts = new Set(allowedPartIds(user, projectId));
-  return images.every(image => String(image.projectId) === String(projectId) &&
-    !image.deletionPending && (user.role === 'admin' || parts.has(String(image.partId))));
+function coversImages(user, projectOrId, images) {
+  if (!user || !Array.isArray(images) || !images.length) return false;
+  const projectId = normalizeId(projectOrId);
+  const access = getEffectiveProjectAccess(user, projectOrId);
+  if (!access.hasAccess) return false;
+  const parts = new Set(access.partIds);
+  return images.every((image) => normalizeId(image?.projectId) === projectId &&
+    !image.deletionPending && (access.allParts || parts.has(String(image.partId || ''))));
 }
 
 function progressFor(job, images, records) {

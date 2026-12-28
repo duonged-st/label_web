@@ -29,7 +29,7 @@ router.post('/evaluate', async (req, res) => {
         return { status: 400, message: 'Ảnh không thuộc dự án đã chọn!' };
       }
 
-      const project = await Project.findById(projectId).select('labels splitPercent splitRatios imagesPerPart');
+      const project = await Project.findById(projectId).select('labels splitPercent splitRatios imagesPerPart partSequence +splitPending');
       if (!project) return { status: 404, message: 'Không tìm thấy dự án!' };
       if (userRole !== 'admin' && !(await canUserAccessImage(req.user, project, image))) {
         return { status: 403, message: 'Bạn không có quyền gán nhãn cho phần này của dự án!' };
@@ -77,7 +77,7 @@ router.delete('/evaluate/:imageId', async (req, res) => {
       }
 
       if (userRole !== 'admin') {
-        const project = await Project.findById(image.projectId).select('splitPercent splitRatios imagesPerPart');
+        const project = await Project.findById(image.projectId).select('splitPercent splitRatios imagesPerPart partSequence +splitPending');
         if (!project || !(await canUserAccessImage(req.user, project, image))) {
           return { status: 403, message: 'Bạn không có quyền reset nhãn của phần này!' };
         }

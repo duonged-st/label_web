@@ -5,7 +5,8 @@ const User = require('../../models/User');
 const { FINAL_MASK_BUCKET } = require('../../config/minio');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { reviewFor, summarizeAnnotationRaterCounts, assertMinSegmentationRatersForApproval } = require('../../utils/segmentationReview');
-const { allowedPartIds } = require('../../utils/jobWorkflow');
+const { normalizeId, getEffectiveProjectAccess } = require('../../utils/projectAccess');
+const { resolveProjectImagePartIds } = require('../../utils/imageParts');
 const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../../utils/segmentationState');
 const { resolveSegmentationSummaries, resolveLegacyAnnotationDoc } = require('../../utils/legacySegmentationCache');
 const {
@@ -44,11 +45,16 @@ async function getProjectReviewQueue(user, projectId) {
   return withProjectWriteLock(projectId, async () => {
     const project = await projectAccess(user, projectId);
     const classes = await catalogFor(project);
+    const access = getEffectiveProjectAccess(user, project);
+    const minSegmentationRaters = normalizeMinSegmentationRaters(project.minSegmentationRaters);
+    if (!access.hasAccess) {
+      return { minSegmentationRaters, classes, users: [], images: [] };
+    }
     const scope = { projectId: project._id, deletionPending: { $ne: true } };
-    if (user.role !== 'admin') scope.partId = { $in: allowedPartIds(user, project._id) };
-    const [images, allSummaries, finalMasks] = await Promise.all([
+    if (!access.allParts) scope.partId = { $in: [...access.partIds, null] };
+    const [rawImages, allSummaries, finalMasks] = await Promise.all([
       Image.find(scope)
-        .select('_id filename path partId uploadDate +segmentationReview')
+        .select('_id filename path partId uploadDate createdAt +segmentationReview')
         .sort({ uploadDate: 1, _id: 1 })
         .lean(),
       resolveSegmentationSummaries(Segmentation, { projectId: project._id }),
@@ -57,6 +63,18 @@ async function getProjectReviewQueue(user, projectId) {
         .sort({ version: -1 })
         .lean()
     ]);
+
+    let images = rawImages;
+    if (!access.allParts && rawImages.some((image) => !image.partId)) {
+      const partMap = await resolveProjectImagePartIds(project, rawImages);
+      const allowedParts = new Set(access.partIds);
+      images = rawImages
+        .map((image) => {
+          const resolvedPartId = image.partId ? String(image.partId) : (partMap.get(normalizeId(image._id)) || null);
+          return image.partId ? image : { ...image, partId: resolvedPartId };
+        })
+        .filter((image) => image.partId && allowedParts.has(String(image.partId)));
+    }
 
     const permitted = new Set(images.map((image) => String(image._id)));
     const summaries = allSummaries.filter((item) => permitted.has(String(item.imageId)));
@@ -98,7 +116,6 @@ async function getProjectReviewQueue(user, projectId) {
       }
     }
 
-    const minSegmentationRaters = normalizeMinSegmentationRaters(project.minSegmentationRaters);
     const users = await User.find({ _id: { $in: Array.from(userIdSet) } }).select('_id username').lean();
     return {
       minSegmentationRaters,

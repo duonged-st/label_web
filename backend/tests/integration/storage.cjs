@@ -409,3 +409,81 @@ test('Admin changes a reviewer password without changing roles, assignments or o
   await api(await login(manager, nextPassword), 'GET', '/users');
   await api(fresh, 'GET', profile);
 });
+
+test('GET /projects stays read-only for legacy partId: null images; PUT /users/:id protects legacy and multi-part grants', async () => {
+  const singleProjId = await newProject();
+  await upload(singleProjId, 2);
+
+  const splitProjId = String((await Project.create({
+    name: randomUUID(), labels: ['A', 'B'], splitPercent: 50, splitRatios: [50, 50], partSequence: 2
+  }))._id);
+  await upload(splitProjId, 4);
+  // Simulate legacy images whose partId is null in MongoDB.
+  await Image.updateMany({ projectId: splitProjId }, { $set: { partId: null } });
+
+  const list = await api(admin, 'GET', '/projects');
+  const splitProj = list.find(p => String(p._id) === splitProjId);
+  assert.ok(splitProj);
+  assert.equal(splitProj.imageCount, 4);
+  assert.deepEqual(splitProj.partCounts, { 1: 2, 2: 2 });
+  assert.equal(await Image.countDocuments({ projectId: splitProjId, partId: null }), 4);
+
+  // Genuine legacy user with allowedProjects only and empty projectPermissions.
+  const legacyUser = await User.create({
+    username: randomUUID(),
+    password: randomUUID(),
+    role: 'user',
+    allowedProjects: [singleProjId, splitProjId],
+    projectPermissions: []
+  });
+  const legacyId = String(legacyUser._id);
+
+  // Changing role preserves singleProjId access and does NOT auto-grant splitProjId.
+  const roleRes = await api(admin, 'PUT', '/users/' + legacyId, {
+    role: 'reviewer',
+    allowedProjects: [singleProjId, splitProjId]
+  });
+  assert.equal(roleRes.user.role, 'reviewer');
+  assert.deepEqual(roleRes.user.allowedProjects.map(p => String(p._id)), [singleProjId]);
+  assert.deepEqual(
+    roleRes.user.projectPermissions.map(e => ({ projectId: String(e.projectId._id), partIds: e.partIds })),
+    [{ projectId: singleProjId, partIds: ['1'] }]
+  );
+
+  // Re-granting multi-part splitProjId without explicit parts or confirmAllPartsProjectIds fails with 400.
+  await api(admin, 'PUT', '/users/' + legacyId, {
+    role: 'reviewer',
+    allowedProjects: [singleProjId, splitProjId],
+    confirmedProjectIds: [splitProjId]
+  }, 400);
+
+  // Explicit part selection grants ONLY part 2.
+  const part2Res = await api(admin, 'PUT', '/users/' + legacyId, {
+    role: 'reviewer',
+    allowedProjects: [singleProjId, splitProjId],
+    projectPermissions: [{ projectId: splitProjId, partIds: ['2'] }]
+  });
+  assert.deepEqual(
+    part2Res.user.projectPermissions.map(e => ({ projectId: String(e.projectId._id), partIds: e.partIds })),
+    [
+      { projectId: singleProjId, partIds: ['1'] },
+      { projectId: splitProjId, partIds: ['2'] }
+    ]
+  );
+
+  // Explicit confirmAllPartsProjectIds grants all valid parts ['1', '2'].
+  const allRes = await api(admin, 'PUT', '/users/' + legacyId, {
+    role: 'reviewer',
+    allowedProjects: [singleProjId, splitProjId],
+    confirmAllPartsProjectIds: [splitProjId]
+  });
+  assert.deepEqual(
+    allRes.user.projectPermissions.map(e => ({ projectId: String(e.projectId._id), partIds: e.partIds })),
+    [
+      { projectId: singleProjId, partIds: ['1'] },
+      { projectId: splitProjId, partIds: ['1', '2'] }
+    ]
+  );
+  // Still zero DB writes on legacy images from GET /projects or PUT /users/:id.
+  assert.equal(await Image.countDocuments({ projectId: splitProjId, partId: null }), 4);
+});

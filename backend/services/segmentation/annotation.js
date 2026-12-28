@@ -3,7 +3,7 @@ const Image = require('../../models/Image');
 const User = require('../../models/User');
 const Segmentation = require('../../models/Segmentation');
 const FinalMask = require('../../models/FinalMask');
-const { canUserAccessImage } = require('../../utils/imageParts');
+const { filterAccessibleImagesForProject } = require('../../utils/imageParts');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { validateAnnotation, areRegionsEqual } = require('../../utils/segmentationValidation');
 const { predictMedSAM, precomputeMedSAM, validateSamInput } = require('../../utils/medsam');
@@ -28,10 +28,10 @@ async function getProjectSegmentationSummary(user, projectId) {
     const project = await projectAccess(user, projectId);
     const classes = await catalogFor(project);
     const images = await Image.find({ projectId: project._id, deletionPending: { $ne: true } })
-      .select('_id projectId partId')
+      .select('_id projectId partId uploadDate createdAt')
       .lean();
-    const access = await Promise.all(images.map((image) => canUserAccessImage(user, project, image)));
-    const ids = images.filter((_, index) => access[index]).map((image) => image._id);
+    const accessibleImages = await filterAccessibleImagesForProject(user, project, images);
+    const ids = accessibleImages.map((image) => image._id);
     const summaries = await resolveSegmentationSummaries(Segmentation, {
       projectId: project._id,
       userId: new mongoose.Types.ObjectId(user.userId),
