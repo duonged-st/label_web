@@ -565,6 +565,119 @@ print("OK")
         finally:
             runtime.tf, runtime._tf_initialized, runtime.TF_AVAILABLE = orig_state
 
+    def test_load_keras_disables_jit_per_model_without_touching_global_xla(self):
+        from service import model_loaders, runtime
+
+        class _FakeKerasModel:
+            def __init__(self):
+                self.jit_compile = True
+
+        loaded_models = []
+
+        def _fake_load_model(path, custom_objects=None, compile=False, **kwargs):
+            m = _FakeKerasModel()
+            loaded_models.append((path, m))
+            return m
+
+        set_jit_spy = Mock(side_effect=AssertionError("global set_jit must not be called"))
+        fake_tf = types.SimpleNamespace(
+            keras=types.SimpleNamespace(
+                applications=types.SimpleNamespace(
+                    imagenet_utils=types.SimpleNamespace(preprocess_input=lambda x: x)
+                ),
+                models=types.SimpleNamespace(load_model=_fake_load_model),
+            ),
+            config=types.SimpleNamespace(
+                list_physical_devices=lambda kind: [],
+                optimizer=types.SimpleNamespace(set_jit=set_jit_spy),
+            ),
+        )
+
+        with patch.object(runtime, "ensure_tensorflow", return_value=fake_tf):
+            w_h5 = model_loaders._load_keras("demo.h5")
+            w_keras = model_loaders._load_keras("demo.keras")
+
+        self.assertEqual(w_h5.backend, "keras")
+        self.assertEqual(w_keras.backend, "keras")
+        self.assertFalse(w_h5.model_obj.jit_compile)
+        self.assertFalse(w_keras.model_obj.jit_compile)
+        self.assertEqual(len(loaded_models), 2)
+        set_jit_spy.assert_not_called()
+
+    @unittest.skipUnless(_has_specs("tensorflow", "numpy"), "Run inside AI image with TensorFlow and NumPy")
+    def test_keras_h5_and_keras_load_predict_unload_reload_with_jit_disabled(self):
+        import tempfile
+        import numpy as np
+        from service import model_loaders, runtime
+
+        tf_mod = runtime.ensure_tensorflow()
+        self.assertIsNotNone(tf_mod)
+
+        # Compat shim solely for Keras 3 model.save() under NumPy 1.26 in this test fixture
+        orig_np_array = np.array
+
+        def _compat_array(obj, dtype=None, *args, **kwargs):
+            if kwargs.get("copy", ...) is None:
+                kwargs["copy"] = False
+            return orig_np_array(obj, dtype=dtype, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            h5_path = os.path.join(tmpdir, "tiny.h5")
+            keras_path = os.path.join(tmpdir, "tiny.keras")
+            try:
+                np.array = _compat_array
+                tf_mod.keras.utils.set_random_seed(123)
+                inp = tf_mod.keras.Input(shape=(32, 32, 3))
+                x = tf_mod.keras.layers.Conv2D(4, 3, padding="same", activation="relu")(inp)
+                x = tf_mod.keras.layers.GlobalAveragePooling2D()(x)
+                out = tf_mod.keras.layers.Dense(3, activation="softmax")(x)
+                base_model = tf_mod.keras.Model(inp, out)
+                base_model.save(h5_path)
+                base_model.save(keras_path)
+            finally:
+                np.array = orig_np_array
+
+            sample_img = Image.new("RGB", (64, 64), (100, 150, 200))
+            arr = np.array(sample_img.resize((32, 32)), dtype=np.float32) / 255.0
+            # Eager and predict() can round differently on GPU even before saving.
+            # Check each execution path against its own pre-reload baseline.
+            batch = arr[np.newaxis, ...]
+            base_model.jit_compile = False
+            ref_eager = base_model(batch, training=False).numpy()[0]
+            ref_probs = base_model.predict(batch, verbose=0)[0]
+            del base_model
+            tf_mod.keras.backend.clear_session()
+
+            class_names = ["a", "b", "c"]
+            for path in (h5_path, keras_path):
+                w1 = model_loaders._load_keras(path)
+                self.assertFalse(w1.model_obj.jit_compile)
+                preds1 = w1.predict(sample_img, class_names=class_names)
+                eager1 = w1.model_obj(batch, training=False).numpy()[0]
+                self.assertLessEqual(float(np.max(np.abs(eager1 - ref_eager))), 1e-5)
+                raw1 = w1.model_obj.predict(batch, verbose=0)[0]
+                self.assertLessEqual(float(np.max(np.abs(raw1 - ref_probs))), 1e-5)
+
+                key = f"test:{os.path.basename(path)}"
+                with model_cache.models_lock:
+                    model_cache.active_models[key] = {
+                        "model_object": w1,
+                        "user_count": 1,
+                        "in_use": 0,
+                        "last_used": model_cache.now_ts(),
+                    }
+                del w1
+                self.assertTrue(model_cache.unload_model(key))
+
+                # Reload after unload + clear_session and confirm identical output
+                w2 = model_loaders._load_keras(path)
+                self.assertFalse(w2.model_obj.jit_compile)
+                preds2 = w2.predict(sample_img, class_names=class_names)
+                raw2 = w2.model_obj.predict(batch, verbose=0)[0]
+                self.assertEqual(preds2, preds1)
+                self.assertEqual(float(np.max(np.abs(raw2 - raw1))), 0.0)
+                tf_mod.keras.backend.clear_session()
+
 
 @unittest.skipUnless(
     _has_specs("torch", "numpy", "skimage", "scipy", "flask"),

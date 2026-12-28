@@ -92,8 +92,19 @@ def _load_keras(path: str) -> ModelWrapper:
         except Exception:
             raise exc
 
+    # Disable XLA JIT per Keras model to avoid missing ptxas in CUDA runtime images
+    # while keeping inference on GPU and leaving global XLA / other frameworks untouched.
+    try:
+        model.jit_compile = False
+    except Exception as jit_exc:
+        logger.debug("[Keras/TF] Không thể đặt model.jit_compile=False: %s", jit_exc)
+
     gpu_list = tf_mod.config.list_physical_devices("GPU")
-    logger.info("[Keras/TF] Nạp thành công. TF GPUs: %s", [g.name for g in gpu_list])
+    logger.info(
+        "[Keras/TF] Nạp thành công (jit_compile=%s). TF GPUs: %s",
+        getattr(model, "jit_compile", "n/a"),
+        [g.name for g in gpu_list],
+    )
     return ModelWrapper("keras", model)
 
 
