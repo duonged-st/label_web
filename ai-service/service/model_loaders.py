@@ -63,7 +63,8 @@ def _load_torch(path: str) -> ModelWrapper:
 
 
 def _load_keras(path: str) -> ModelWrapper:
-    if not runtime.TF_AVAILABLE or runtime.tf is None:
+    tf_mod = runtime.ensure_tensorflow()
+    if tf_mod is None:
         raise RuntimeError(
             "TensorFlow chưa khả dụng. "
             "Kiểm tra bản TensorFlow trong image ai-service."
@@ -72,17 +73,17 @@ def _load_keras(path: str) -> ModelWrapper:
     custom_objects = {}
     try:
         # Hỗ trợ chức năng tiền xử lý chuẩn của ImageNet / ResNet
-        custom_objects["preprocess_input"] = runtime.tf.keras.applications.imagenet_utils.preprocess_input
+        custom_objects["preprocess_input"] = tf_mod.keras.applications.imagenet_utils.preprocess_input
     except Exception:
         pass
 
     try:
         # Load model không compile (để tránh lỗi custom loss/metric) và dùng custom objects
-        model = runtime.tf.keras.models.load_model(path, custom_objects=custom_objects, compile=False)
+        model = tf_mod.keras.models.load_model(path, custom_objects=custom_objects, compile=False)
     except Exception as exc:
         try:
             # Thử lại với safe_mode=False nếu cần thiết
-            model = runtime.tf.keras.models.load_model(
+            model = tf_mod.keras.models.load_model(
                 path,
                 custom_objects=custom_objects,
                 compile=False,
@@ -91,7 +92,7 @@ def _load_keras(path: str) -> ModelWrapper:
         except Exception:
             raise exc
 
-    gpu_list = runtime.tf.config.list_physical_devices("GPU")
+    gpu_list = tf_mod.config.list_physical_devices("GPU")
     logger.info("[Keras/TF] Nạp thành công. TF GPUs: %s", [g.name for g in gpu_list])
     return ModelWrapper("keras", model)
 

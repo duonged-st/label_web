@@ -37,6 +37,14 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype in (torch.float16, torch.bfloat16):
+            orig_dtype = x.dtype
+            x_f = x.to(torch.float32)
+            u = x_f.mean(1, keepdim=True)
+            s = (x_f - u).pow(2).mean(1, keepdim=True)
+            x_f = (x_f - u) / torch.sqrt(s + self.eps)
+            x_f = self.weight.to(torch.float32)[:, None, None] * x_f + self.bias.to(torch.float32)[:, None, None]
+            return x_f.to(orig_dtype)
         u = x.mean(1, keepdim=True)
         s = (x - u).pow(2).mean(1, keepdim=True)
         x = (x - u) / torch.sqrt(s + self.eps)

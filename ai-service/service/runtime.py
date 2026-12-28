@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import io
 import logging
 import os
@@ -10,19 +11,41 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-try:
-    import tensorflow as tf
-    gpus = tf.config.list_physical_devices("GPU")
-    for gpu in gpus:
-        try:
-            tf.config.experimental.set_memory_growth(gpu, True)
-        except RuntimeError:
-            pass
-    TF_AVAILABLE = True
-    TF_GPU_COUNT = len(gpus)
+_TRUTHY_FLAGS = {"1", "true", "yes", "on"}
+_FALSY_FLAGS = {"0", "false", "no", "off"}
+
+
+def _is_lazy_tf_enabled() -> bool:
+    raw = os.getenv("AI_LAZY_TF", "true").strip().lower()
+    if raw in _FALSY_FLAGS:
+        return False
+    return raw in _TRUTHY_FLAGS or True
+
+
+def _detect_tf_installed() -> bool:
+    try:
+        return importlib.util.find_spec("tensorflow") is not None
+    except (ImportError, ValueError, ModuleNotFoundError):
+        return False
+
+
+_tf_lock = threading.Lock()
+_tf_initialized = False
+_tf_load_error: Optional[Exception] = None
+
+tf = None
+TF_INSTALLED = _detect_tf_installed()
+TF_AVAILABLE = TF_INSTALLED
+TF_GPU_COUNT = 0
+
+
+def _apply_keras_layer_patch() -> None:
     try:
         import keras
+
         original_layer_init = keras.src.layers.Layer.__init__
+        if getattr(original_layer_init, "_labelweb_patched", False):
+            return
 
         def patched_layer_init(self, *args, **kwargs):
             kwargs.pop("quantization_config", None)
@@ -30,13 +53,56 @@ try:
             kwargs.pop("data_format", None)
             original_layer_init(self, *args, **kwargs)
 
+        patched_layer_init._labelweb_patched = True
         keras.src.layers.Layer.__init__ = patched_layer_init
     except Exception:
         pass
-except Exception:
-    tf = None
-    TF_AVAILABLE = False
-    TF_GPU_COUNT = 0
+
+
+def ensure_tensorflow():
+    """Thread-safe lazy importer and initializer for TensorFlow/Keras."""
+    global tf, TF_AVAILABLE, TF_GPU_COUNT, _tf_initialized, _tf_load_error
+    if _tf_initialized:
+        return tf
+    with _tf_lock:
+        if _tf_initialized:
+            return tf
+        try:
+            import tensorflow as _tf
+
+            gpus = _tf.config.list_physical_devices("GPU")
+            for gpu in gpus:
+                try:
+                    _tf.config.experimental.set_memory_growth(gpu, True)
+                except RuntimeError:
+                    pass
+            _apply_keras_layer_patch()
+            tf = _tf
+            TF_AVAILABLE = True
+            TF_GPU_COUNT = len(gpus)
+            _tf_load_error = None
+            logger.info("[Startup] Đã lazy-load TensorFlow (%d GPU).", TF_GPU_COUNT)
+        except Exception as exc:
+            tf = None
+            TF_AVAILABLE = False
+            TF_GPU_COUNT = 0
+            _tf_load_error = exc
+            logger.warning("[Startup] Không thể nạp TensorFlow: %s", exc)
+        finally:
+            _tf_initialized = True
+        return tf
+
+
+def is_tf_loaded() -> bool:
+    return _tf_initialized and tf is not None
+
+
+def is_tf_available() -> bool:
+    return bool(TF_AVAILABLE)
+
+
+if not _is_lazy_tf_enabled():
+    ensure_tensorflow()
 
 try:
     from ultralytics import YOLO
@@ -92,6 +158,7 @@ TORCH_DEVICE = "cuda:0" if CUDA_AVAILABLE else "cpu"
 def gpu_info() -> Dict:
     info = {
         "tf_gpus": TF_GPU_COUNT,
+        "tf_loaded": is_tf_loaded(),
         "cuda_available": CUDA_AVAILABLE,
         "torch_device": TORCH_DEVICE if TORCH_AVAILABLE else None,
         "ort_gpu": False,
@@ -199,7 +266,19 @@ def fetch_image(image_key: str) -> Image.Image:
         try:
             response = client.get_object(MINIO_IMAGE_BUCKET, image_key)
             try:
-                return Image.open(io.BytesIO(response.read())).convert("RGB")
+                raw_bytes = response.read()
+                buf = io.BytesIO(raw_bytes)
+                del raw_bytes
+                img = Image.open(buf)
+                if img.mode == "RGB":
+                    img.load()
+                    buf.close()
+                    return img
+                try:
+                    return img.convert("RGB")
+                finally:
+                    img.close()
+                    buf.close()
             finally:
                 response.close()
                 response.release_conn()
