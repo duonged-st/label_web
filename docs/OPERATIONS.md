@@ -11,10 +11,12 @@ Tài liệu này mô tả cách vận hành hằng ngày, kiểm tra sức khỏ
 | File | Mục đích |
 | --- | --- |
 | [`docker-compose.yml`](../docker-compose.yml) | Môi trường phát triển local (build trực tiếp từ source code). |
-| [`docker-compose.prod.yml`](../docker-compose.prod.yml) | Môi trường chạy lab/production dùng image đã build sẵn từ Docker Hub (`include: docker-compose.ops.yml`). |
+| [`docker-compose.prod.yml`](../docker-compose.prod.yml) | Môi trường chạy lab/production dùng image từ Docker Hub, chạy độc lập. |
 | [`docker-compose.ops.yml`](../docker-compose.ops.yml) | Dịch vụ vận hành tùy chọn (`backup`, `monitoring`, `monitoring-gpu`) bật/tắt theo Docker Compose profile. |
 
-Mặc định khi chạy `docker compose -f docker-compose.prod.yml up -d`, chỉ 5 service cốt lõi được bật (`mongodb`, `minio`, `ai-service`, `backend`, `frontend`). Backup tự động và Monitoring chỉ chạy khi bật profile tương ứng.
+Mặc định khi chạy `docker compose -f docker-compose.prod.yml up -d`, chỉ 5 service cốt lõi được bật (`mongodb`, `minio`, `ai-service`, `backend`, `frontend`). Chỉ frontend mở cổng trên máy chủ. Nginx chuyển tiếp `/api/` đến `backend:5000` qua mạng Docker. Nếu lab dùng cổng 8855, đặt `LABELWEB_HTTP_PORT=8855` trong `.env` và cập nhật `CORS_ORIGINS` trong `backend/.env` theo địa chỉ web thực tế. Kiểm tra các công cụ ngoài Docker đang gọi trực tiếp cổng 5000, 27019, 9000 hoặc 9001 trước khi chuyển đổi.
+
+**Khi nâng cấp** hãy thêm `-f docker-compose.ops.yml` vào các lệnh hoặc lịch chạy backup và monitoring đang dùng `--profile`. Giữ cùng bộ file và profile khi quản lý các dịch vụ này. Tránh `--remove-orphans` khi chỉ dùng file prod vì có thể xóa container vận hành.
 
 ---
 
@@ -35,13 +37,13 @@ LABELWEB_DEVICE=gpu docker compose -f docker-compose.prod.yml up -d
 
 ```bash
 # Bật thêm backup tự động hằng ngày
-docker compose -f docker-compose.prod.yml --profile backup up -d
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile backup up -d
 
 # Bật thêm stack giám sát (CPU host)
-docker compose -f docker-compose.prod.yml --profile monitoring up -d
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile monitoring up -d
 
 # Bật đầy đủ cả Backup + Monitoring + GPU Exporter trên máy có GPU NVIDIA
-LABELWEB_DEVICE=gpu docker compose -f docker-compose.prod.yml --profile backup --profile monitoring --profile monitoring-gpu up -d
+LABELWEB_DEVICE=gpu docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile backup --profile monitoring --profile monitoring-gpu up -d
 ```
 
 ### Thứ tự khởi động & Healthcheck
@@ -58,7 +60,8 @@ Kiểm tra nhanh tình trạng toàn bộ container:
 
 ```bash
 docker compose -f docker-compose.prod.yml ps
-curl -s http://127.0.0.1:5000/api/health
+# Qua frontend, thay 80 bằng cổng web đã cấu hình nếu cần
+curl -s http://127.0.0.1:80/api/health
 ```
 
 Phản hồi mẫu của `/api/health`:

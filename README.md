@@ -137,13 +137,13 @@ On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVI
 
 On first startup, `ai-service` automatically downloads `medsam_vit_b.pth` from Zenodo into the persistent `medsam_models` Docker volume (`/models`) and verifies its SHA-256 checksum. Existing valid weights mounted from `./ai-service/models/medsam_vit_b.pth` (`/legacy-models`) are reused and copied into the volume without re-downloading. If downloading fails, only MedSAM is marked `disabled` and all other features continue working. See [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) for optional `MEDSAM_*` environment variables.
 
-After the containers start, open:
+Local development endpoints (`docker-compose.yml`, default ports)
 
 | Service                 | URL                          |
 | ----------------------- | ---------------------------- |
 | Web application         | http://localhost             |
 | Backend API             | http://localhost:5000/api    |
-| AI service health check | `http://localhost:5000/api/health` (`dependencies.aiService`; port `5001` is internal to the Docker network) |
+| AI service health check | `http://localhost/api/health` (`dependencies.aiService`; port `5001` is internal to the Docker network) |
 | MinIO console           | http://localhost:9001        |
 | MongoDB host port       | `localhost:27019`            |
 
@@ -359,7 +359,9 @@ When creating a version release (e.g. `v1.0.0`) on a commit whose services were 
 
 ### 4. Running Prebuilt Images (`docker-compose.prod.yml`)
 
-`docker-compose.prod.yml` preserves the exact service names, ports, internal networking, healthchecks, GPU reservation config, `backend/.env` integration, and volume mounts (`./mongo_data`, `./minio_data`, `medsam_models`, and read-only `./ai-service/models`) of `docker-compose.yml`, while pulling prebuilt images from Docker Hub.
+`docker-compose.prod.yml` runs the five core services using prebuilt images. Production publishes only the frontend. Nginx forwards `/api/` to `backend:5000`. Check `http://localhost/api/health` on the default port. Direct host access to ports 5000, 27019, 9000 and 9001 remains available in development only. Check external clients before switching. Keep the same Compose project name and data paths (`./mongo_data`, `./minio_data`, `medsam_models` and read-only `./ai-service/models`).
+
+Backup and monitoring now require an explicit `-f docker-compose.ops.yml` in addition to the production file and the desired profile. Update existing scripts and schedules using the [operations guide](docs/OPERATIONS.md).
 
 1. Ensure `.env` and `backend/.env` exist and preserve your existing database/MinIO credentials.
 2. Add Docker Hub settings to `.env` (see `.env.example`):
@@ -367,6 +369,8 @@ When creating a version release (e.g. `v1.0.0`) on a commit whose services were 
 ```dotenv
 DOCKERHUB_USERNAME=your-dockerhub-username
 IMAGE_TAG=latest
+# Optional host port (default 80). Set CORS_ORIGINS in backend/.env to the browser origin.
+# LABELWEB_HTTP_PORT=8855
 # Optional for NVIDIA GPU hosts:
 # LABELWEB_DEVICE=gpu
 ```
@@ -421,7 +425,7 @@ docker compose -f docker-compose.prod.yml logs --tail=50
 * **Backend exits at startup:** Ensure `backend/.env` exists and `JWT_SECRET` contains at least 32 characters.
 * If MongoDB authentication fails, check that `MONGO_URI` uses the credentials configured when the database was initialized.
 * **Image or model storage fails:** Ensure the backend, AI service, and MinIO use matching access keys and bucket names.
-* **AI prediction is unavailable:** Load the model from Model Management and check `http://localhost:5000/api/health` (`dependencies.aiService`). Port `5001` of `ai-service` is internal to the Docker network and is not published to the host; to query it directly inside the container, run `docker compose exec ai-service python -c "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:5001/health', headers={'X-AI-Service-Token': os.getenv('AI_SERVICE_TOKEN', '').strip()}); print(urllib.request.urlopen(req, timeout=4).read().decode())"`.
+* **AI prediction is unavailable:** Load the model from Model Management and check `http://localhost/api/health` (`dependencies.aiService`). Port `5001` of `ai-service` is internal to the Docker network and is not published to the host; to query it directly inside the container, run `docker compose exec ai-service python -c "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:5001/health', headers={'X-AI-Service-Token': os.getenv('AI_SERVICE_TOKEN', '').strip()}); print(urllib.request.urlopen(req, timeout=4).read().decode())"`.
 * **Frontend changes do not appear:** Rebuild it with `docker compose up -d --build frontend`.
 
 ## Acknowledgements

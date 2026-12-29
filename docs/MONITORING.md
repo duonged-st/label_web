@@ -50,16 +50,16 @@ GRAFANA_ADMIN_PASSWORD=thay-bang-mat-khau-manh-it-nhat-12-ky-tu
 
 ```bash
 # Trên máy không có GPU (hoặc không cần theo dõi GPU)
-docker compose -f docker-compose.prod.yml --profile monitoring up -d
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile monitoring up -d
 
 # Trên server lab có GPU NVIDIA + NVIDIA Container Toolkit
-docker compose -f docker-compose.prod.yml --profile monitoring --profile monitoring-gpu up -d
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile monitoring --profile monitoring-gpu up -d
 ```
 
 ### Tắt Monitoring (không làm gián đoạn ứng dụng LabelWeb)
 
 ```bash
-docker compose -f docker-compose.prod.yml --profile monitoring --profile monitoring-gpu stop prometheus alertmanager grafana node-exporter cadvisor blackbox-exporter dcgm-exporter
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile monitoring --profile monitoring-gpu stop prometheus alertmanager grafana node-exporter cadvisor blackbox-exporter dcgm-exporter
 ```
 
 *(Để bật với `docker-compose.yml` ở môi trường dev, gộp hai file: `docker compose -f docker-compose.yml -f docker-compose.ops.yml --profile monitoring up -d`.)*

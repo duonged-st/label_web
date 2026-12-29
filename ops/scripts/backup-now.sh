@@ -8,4 +8,4 @@ if [[ "${1:-}" == "-f" && -n "${2:-}" ]]; then
   shift 2
 fi
 
-exec docker compose -f "$COMPOSE_FILE" --profile backup run --rm backup /scripts/backup.sh "$@"
+exec docker compose -f "$COMPOSE_FILE" -f "$(dirname "$COMPOSE_FILE")/docker-compose.ops.yml" --profile backup run --rm backup /scripts/backup.sh "$@"

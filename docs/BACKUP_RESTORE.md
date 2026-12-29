@@ -52,7 +52,7 @@ BACKUP_REQUIRE_ENCRYPTION=true
 ### Bật backup tự động hằng ngày
 
 ```bash
-docker compose -f docker-compose.prod.yml --profile backup up -d
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile backup up -d
 ```
 
 ### Chạy backup thủ công ngay lập tức
@@ -60,7 +60,7 @@ docker compose -f docker-compose.prod.yml --profile backup up -d
 ```bash
 ./ops/scripts/backup-now.sh
 # Hoặc chạy trực tiếp bằng docker compose:
-docker compose -f docker-compose.prod.yml --profile backup run --rm backup /scripts/backup.sh
+docker compose -f docker-compose.prod.yml -f docker-compose.ops.yml --profile backup run --rm backup /scripts/backup.sh
 ```
 
 Mỗi snapshot được lưu trong `${LABELWEB_BACKUP_DIR}/snapshots/<YYYYMMDDTHHMMSSZ>/`:

@@ -1,14 +1,14 @@
-x-logging: &default-logging
-  driver: json-file
-  options:
-    max-size: "10m"
-    max-file: "5"
+# Development builds from source and keeps debugging ports on localhost.
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
 
 services:
   mongodb:
+    <<: *service
     image: mongo:latest
-    restart: unless-stopped
-    logging: *default-logging
     ports:
       - "127.0.0.1:27019:27017"
     environment:
@@ -24,21 +24,15 @@ services:
       retries: 6
 
   backend:
+    <<: *service
     build: ./backend
-    restart: unless-stopped
-    logging: *default-logging
     depends_on:
-      mongodb:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-      ai-service:
-        condition: service_started
-        required: false
+      mongodb: { condition: service_healthy }
+      minio: { condition: service_healthy }
+      ai-service: { condition: service_started, required: false }
     ports:
       - "127.0.0.1:5000:5000"
-    env_file:
-      - ./backend/.env
+    env_file: ./backend/.env
     environment:
       AI_SERVICE_URL: http://ai-service:5001
       MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
@@ -51,14 +45,12 @@ services:
       retries: 6
 
   frontend:
+    <<: *service
     build: ./frontend
-    restart: unless-stopped
-    logging: *default-logging
     ports:
-      - "80:80"
+      - "${LABELWEB_HTTP_PORT:-80}:80"
     depends_on:
-      backend:
-        condition: service_healthy
+      backend: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:80/nginx-health"]
       interval: 10s
@@ -67,17 +59,13 @@ services:
       retries: 5
 
   ai-service:
-    extends:
-      service: ai-device-${LABELWEB_DEVICE:-cpu}
+    <<: *service
+    extends: { service: "ai-device-${LABELWEB_DEVICE:-cpu}" }
     profiles: !reset []
     scale: 1
-    restart: unless-stopped
-    logging: *default-logging
-    env_file:
-      - ./backend/.env
+    env_file: ./backend/.env
     depends_on:
-      minio:
-        condition: service_healthy
+      minio: { condition: service_healthy }
     environment:
       MINIO_ENDPOINT: minio
       MINIO_PORT: 9000
@@ -105,9 +93,8 @@ services:
       retries: 5
 
   minio:
+    <<: *service
     image: minio/minio
-    restart: unless-stopped
-    logging: *default-logging
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"

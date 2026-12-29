@@ -1,19 +1,14 @@
-include:
-  - docker-compose.ops.yml
-
-x-logging: &default-logging
-  driver: json-file
-  options:
-    max-size: "10m"
-    max-file: "5"
+# Optional backup and monitoring: add -f docker-compose.ops.yml with the desired profile.
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
 
 services:
   mongodb:
+    <<: *service
     image: mongo:latest
-    restart: unless-stopped
-    logging: *default-logging
-    ports:
-      - "127.0.0.1:27019:27017"
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?Set MONGO_INITDB_ROOT_USERNAME in .env}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in .env}
@@ -27,21 +22,13 @@ services:
       retries: 6
 
   backend:
+    <<: *service
     image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME in .env}/labelweb-backend:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
-    restart: unless-stopped
-    logging: *default-logging
     depends_on:
-      mongodb:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-      ai-service:
-        condition: service_started
-        required: false
-    ports:
-      - "127.0.0.1:5000:5000"
-    env_file:
-      - ./backend/.env
+      mongodb: { condition: service_healthy }
+      minio: { condition: service_healthy }
+      ai-service: { condition: service_started, required: false }
+    env_file: ./backend/.env
     environment:
       AI_SERVICE_URL: http://ai-service:5001
       MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
@@ -54,14 +41,12 @@ services:
       retries: 6
 
   frontend:
+    <<: *service
     image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME in .env}/labelweb-frontend:${FRONTEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
-    restart: unless-stopped
-    logging: *default-logging
     ports:
-      - "80:80"
+      - "${LABELWEB_HTTP_PORT:-80}:80"
     depends_on:
-      backend:
-        condition: service_healthy
+      backend: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:80/nginx-health || wget -q --spider http://127.0.0.1:80/"]
       interval: 10s
@@ -70,17 +55,13 @@ services:
       retries: 5
 
   ai-service:
-    extends:
-      service: ai-device-${LABELWEB_DEVICE:-cpu}
+    <<: *service
+    extends: { service: "ai-device-${LABELWEB_DEVICE:-cpu}" }
     profiles: !reset []
     scale: 1
-    restart: unless-stopped
-    logging: *default-logging
-    env_file:
-      - ./backend/.env
+    env_file: ./backend/.env
     depends_on:
-      minio:
-        condition: service_healthy
+      minio: { condition: service_healthy }
     environment:
       MINIO_ENDPOINT: minio
       MINIO_PORT: 9000
@@ -108,12 +89,8 @@ services:
       retries: 5
 
   minio:
+    <<: *service
     image: minio/minio
-    restart: unless-stopped
-    logging: *default-logging
-    ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:9001:9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
