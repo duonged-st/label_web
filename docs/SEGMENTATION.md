@@ -89,13 +89,18 @@ MedSAM nằm trong container **ai-service**. Backend xác thực quyền ảnh t
 
 Code kiến trúc được lấy từ repo MedSAM đã clone, commit d71e8a1a99ad751840a22a7fa3ecfb4166fb1488. Tiền xử lý và decoder theo MedSAM_Inference.py. Nguồn và giấy phép nằm trong ai-service/medsam_vendor/NOTICE và LICENSE.
 
-Khi khởi động lần đầu, `ai-service` tự động kiểm tra trọng số `medsam_vit_b.pth` trong Docker volume riêng `medsam_models` (mount tại `/models`):
+Image AI chứa nguyên bản [trọng số MedSAM ViT-B phiên bản 1.0](https://doi.org/10.5281/zenodo.10689643) của Jun Ma và Bo Wang (2024), theo [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Thông tin ghi công và toàn văn giấy phép nằm trong `/app/medsam_vendor/NOTICE` và `/app/medsam_vendor/CC-BY-4.0.txt`.
 
-- Nếu file đã tồn tại và khớp mã SHA-256 (`34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74`), dịch vụ dùng lại ngay, không tải lại.
-- Nếu máy chủ đã có sẵn trọng số tại `ai-service/models/medsam_vit_b.pth` (mount chỉ đọc tại `/legacy-models`), dịch vụ sẽ xác thực SHA-256 và sao chép an toàn sang volume `medsam_models` để dùng lâu dài (không cần tải lại).
-- Nếu chưa có file hợp lệ và `MEDSAM_AUTO_DOWNLOAD=true` (mặc định), dịch vụ tải từ nguồn chính thức Zenodo (`https://zenodo.org/records/10689643/files/medsam_vit_b.pth?download=1`, MD5 `3bb6db55bd0c9ca30b61248bca72f8d6`, ~375 MB) vào file tạm, có retry/timeout và khóa chống tải trùng, kiểm tra SHA-256 rồi mới đổi tên sang `/models/medsam_vit_b.pth`.
-- Nếu tải hoặc kiểm tra thất bại, chỉ MedSAM được chuyển sang trạng thái `disabled` kèm log rõ ràng; Classification và các chức năng khác vẫn hoạt động bình thường.
-- Trọng số không được đóng gói vào Docker image và luôn được bỏ qua khi commit lên Git. Có thể tắt tự tải hoặc đổi nguồn/timeout/retry bằng các biến `MEDSAM_AUTO_DOWNLOAD`, `MEDSAM_DOWNLOAD_URL`, `MEDSAM_EXPECTED_SHA256`, `MEDSAM_DOWNLOAD_TIMEOUT_SECONDS`, `MEDSAM_DOWNLOAD_RETRIES` trong `.env`.
+Khi build chưa có cache, Docker tải tệp từ Zenodo và kiểm tra SHA-256 `34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74`. Build dừng nếu tải lỗi hoặc sai mã. File .pth vẫn được loại khỏi Git và ngữ cảnh build.
+
+Khi chạy, tất cả nguồn đều phải khớp SHA-256 mong đợi. Thứ tự ưu tiên như sau.
+
+1. Dùng tệp hợp lệ đã lưu trong volume tại `/models/medsam_vit_b.pth`.
+2. Với SHA-256 mặc định, đọc trực tiếp bản trong image tại `/opt/medsam/medsam_vit_b.pth`. Bước này hoạt động ngoại tuyến, không ghi vào volume.
+3. Nếu cần, dùng file cũ tại `/legacy-models/medsam_vit_b.pth` và sao chép sang volume khi có quyền ghi.
+4. Nếu chưa có bản hợp lệ và `MEDSAM_AUTO_DOWNLOAD=true` (mặc định), tải về volume theo `MEDSAM_DOWNLOAD_URL`, `MEDSAM_DOWNLOAD_TIMEOUT_SECONDS` và `MEDSAM_DOWNLOAD_RETRIES`. Đặt `MEDSAM_AUTO_DOWNLOAD=false` để cấm tải khi chạy. Với trọng số khác, đặt `MEDSAM_EXPECTED_SHA256` tương ứng trong `.env`.
+
+Nếu không có trọng số hợp lệ, chỉ MedSAM chuyển sang `disabled`. Classification vẫn dùng các model riêng.
 
 Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
 

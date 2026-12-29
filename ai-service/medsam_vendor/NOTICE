@@ -9,5 +9,19 @@ local checkpoint loading and inference-only imports.
 
 The preprocessing and box-prompt decoder in ../medsam_model.py are adapted
 from MedSAM_Inference.py by Jun Ma and the MedSAM contributors at this commit.
-Model weights are distributed separately by the authors.
+
+Bundled weights (separate license from the code above)
+Jun Ma and Bo Wang (2024). Pretrained Model Weights for MedSAM: Segment
+Anything in Medical Images, version 1.0. Zenodo.
+https://doi.org/10.5281/zenodo.10689643
 https://zenodo.org/records/10689643
+
+The original medsam_vit_b.pth is included without modification at
+/opt/medsam/medsam_vit_b.pth in the LabelWeb AI service image.
+SHA-256: 34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74
+
+Creative Commons Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+See CC-BY-4.0.txt for the full license, including the disclaimer of
+warranties and limitation of liability in Section 5.
+No endorsement by the authors is implied.

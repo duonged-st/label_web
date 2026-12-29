@@ -18,7 +18,7 @@ Trong LabelWeb, dữ liệu dự án nằm ở hai nơi liên kết chặt chẽ
 - **Khi Restore:** luôn **phục hồi các bucket MinIO trước**, sau đó mới chạy **`mongorestore --drop`** vào MongoDB.
 - Sau khi restore xong, khởi động lại container `backend` để hàm `reconcileInterruptedApprovals` đối soát lại mọi giao dịch duyệt Final Mask (nếu có).
 
-> **Lưu ý về trọng số MedSAM:** Trọng số nền `medsam_vit_b.pth` được lưu trong Docker volume riêng `medsam_models` (tự động tải và xác thực SHA-256 từ Zenodo khi khởi động lần đầu; nếu đã có file tại `ai-service/models/medsam_vit_b.pth` sẽ được dùng lại và sao chép sang volume). File không nằm trong MongoDB/MinIO nên khi khôi phục trên máy mới không có internet, hãy sao lưu kèm tệp trọng số cùng với `.env` và `backend/.env`.
+> **Trọng số MedSAM** đã có sẵn trong image AI mới. Khi khôi phục ngoại tuyến, giữ một bản image tương ứng. Nếu dùng trọng số tùy chỉnh hoặc image cũ, hãy sao lưu riêng checkpoint cùng cấu hình SHA-256. Giữ nguyên volume `medsam_models` và thư mục `ai-service/models` hiện có. Các model Classification do người dùng tải lên vẫn cần sao lưu cùng MinIO.
 
 ---
 

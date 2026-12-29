@@ -32,6 +32,7 @@ DEFAULT_MEDSAM_SHA256 = (
     "34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74"
 )
 DEFAULT_LEGACY_CHECKPOINT = "/legacy-models/medsam_vit_b.pth"
+BUNDLED_CHECKPOINT = "/opt/medsam/medsam_vit_b.pth"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_RETRIES = 3
 DEFAULT_BACKOFF_SECONDS = 2.0
@@ -351,6 +352,13 @@ def ensure_medsam_checkpoint(
     if is_valid_checkpoint(target_path, expected_sha256):
         logger.info("[MedSAM] Dùng lại trọng số hiện có hợp lệ tại %s", target_path)
         return target_path
+
+    # Keep existing volumes intact. The image copy is outside both Compose mounts.
+    if expected_sha256 == DEFAULT_MEDSAM_SHA256 and is_valid_checkpoint(
+        BUNDLED_CHECKPOINT, expected_sha256
+    ):
+        logger.info("[MedSAM] Dùng trọng số có sẵn trong image tại %s", BUNDLED_CHECKPOINT)
+        return BUNDLED_CHECKPOINT
 
     legacy_path = get_legacy_checkpoint()
 

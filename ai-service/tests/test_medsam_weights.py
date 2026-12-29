@@ -98,6 +98,42 @@ class MedSamWeightsTests(unittest.TestCase):
             model_cache.medsam_state.update({"status": "loading", "error": None})
             model_cache._workers_started = False
 
+    def test_image_checkpoint_runs_offline_without_writing_or_shadowing_valid_volume(self):
+        bundled = os.path.join(self.base_dir, "bundled.pth")
+        with open(bundled, "wb") as fh:
+            fh.write(self.payload)
+        with patch.object(medsam_weights, "BUNDLED_CHECKPOINT", bundled), \
+             patch.object(medsam_weights, "DEFAULT_MEDSAM_SHA256", self.expected_sha256), \
+             patch.dict(os.environ, {"MEDSAM_EXPECTED_SHA256": self.expected_sha256}), \
+             patch.object(medsam_weights, "_download_to_target", side_effect=AssertionError("network")), \
+             patch.object(medsam_weights, "_checkpoint_lock", side_effect=AssertionError("write")):
+            for auto in ("true", "false"):
+                with patch.dict(os.environ, {"MEDSAM_AUTO_DOWNLOAD": auto}):
+                    self.assertEqual(medsam_weights.ensure_medsam_checkpoint(self.target), bundled)
+            self.assertFalse(os.path.exists(os.path.dirname(self.target)))
+            os.makedirs(os.path.dirname(self.target))
+            with open(self.target, "wb") as fh:
+                fh.write(b"invalid")
+            self.assertEqual(medsam_weights.ensure_medsam_checkpoint(self.target), bundled)
+            with open(self.target, "rb") as fh:
+                self.assertEqual(fh.read(), b"invalid")
+            with open(self.target, "wb") as fh:
+                fh.write(self.payload)
+            self.assertEqual(medsam_weights.ensure_medsam_checkpoint(self.target), self.target)
+
+    def test_rejects_corrupt_or_nonmatching_image_weights_offline(self):
+        bundled = os.path.join(self.base_dir, "bundled.pth")
+        with patch.object(medsam_weights, "BUNDLED_CHECKPOINT", bundled), \
+             patch.object(medsam_weights, "DEFAULT_MEDSAM_SHA256", self.expected_sha256), \
+             patch.dict(os.environ, {"MEDSAM_AUTO_DOWNLOAD": "false", "MEDSAM_LEGACY_CHECKPOINT": ""}):
+            for data, expected in [(b"broken", self.expected_sha256), (self.payload, _sha256_bytes(b"custom"))]:
+                with open(bundled, "wb") as fh:
+                    fh.write(data)
+                with patch.dict(os.environ, {"MEDSAM_EXPECTED_SHA256": expected}):
+                    with self.assertRaises(medsam_weights.MedSAMWeightError):
+                        medsam_weights.ensure_medsam_checkpoint(self.target)
+            self.assertFalse(os.path.exists(self.target))
+
     def test_reuses_valid_existing_checkpoint_without_network_or_writes(self):
         os.makedirs(os.path.dirname(self.target), exist_ok=True)
         with open(self.target, "wb") as fh:
