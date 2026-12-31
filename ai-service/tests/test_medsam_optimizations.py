@@ -157,8 +157,8 @@ class MedSamWarmupStateTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    all(find_spec(name) for name in ("torch", "numpy", "skimage", "flask")),
-    "Run inside the AI image with PyTorch, scikit-image, and Flask",
+    all(find_spec(name) for name in ("torch", "numpy", "scipy", "flask")),
+    "Run inside the AI image with PyTorch, SciPy, and Flask",
 )
 class MedSamOptimizationTests(unittest.TestCase):
     def _build_mocked_sam(self, device="cpu"):
@@ -203,7 +203,7 @@ class MedSamOptimizationTests(unittest.TestCase):
                     args = (torch.device("cpu"),) + args[1:]
             return orig_tensor_to(self_t, *args, **kwargs)
 
-        with patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px), \
+        with patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px), \
              patch.object(torch, "as_tensor", side_effect=lambda arr, **kw: torch.zeros(arr.shape, dtype=torch.float32)), \
              patch.object(torch.Tensor, "to", _fake_tensor_to), \
              patch.object(torch.cuda, "mem_get_info", return_value=(3 * 1024 ** 3, 6 * 1024 ** 3)), \
@@ -242,7 +242,7 @@ class MedSamOptimizationTests(unittest.TestCase):
                 return make_image(idx)
             return _load
 
-        with patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+        with patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
             cold = sam.predict(make_image(0), {"x": 2, "y": 2, "width": 8, "height": 8})
             self.assertFalse(cold["embeddingCached"])
             self.assertEqual(model.image_encoder.call_count, 1)
@@ -267,7 +267,7 @@ class MedSamOptimizationTests(unittest.TestCase):
             self.assertEqual(model.image_encoder.call_count, 2)
 
             sam_ref, _, _ = self._build_mocked_sam("cpu")
-            with patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+            with patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
                 ref = sam_ref.predict(make_image(1), {"x": 2, "y": 2, "width": 8, "height": 8})
             self.assertEqual(seg1["box"], ref["box"])
             self.assertEqual(seg1["runs"], ref["runs"])
@@ -301,7 +301,7 @@ class MedSamOptimizationTests(unittest.TestCase):
             return Image.new("RGB", (16, 16), (42, 84, 126))
 
         results = {}
-        with patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+        with patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
             t1 = threading.Thread(
                 target=lambda: results.setdefault(
                     "pre", sam.precompute(image_key="shared.png", image_loader=load_shared)
@@ -373,7 +373,7 @@ class MedSamOptimizationTests(unittest.TestCase):
                 }
 
             with patch.object(api_mod, "fetch_image", side_effect=lambda _key: Image.new("RGB", (20, 20), (10, 20, 30))), \
-                 patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+                 patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
                 pre_res = client.post("/precompute", json={"image_key": "scan.png"}, headers=headers)
                 self.assertEqual(pre_res.status_code, 200)
                 self.assertFalse(pre_res.get_json()["embeddingCached"])
@@ -654,7 +654,7 @@ class MedSamOptimizationTests(unittest.TestCase):
              patch.object(nn.Module, "to", _cpu_safe_module_to), \
              patch.object(torch.Tensor, "to", _cpu_safe_tensor_to), \
              patch.object(torch, "as_tensor", _cpu_safe_as_tensor), \
-             patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+             patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
             sam = medsam_model.MedSAM("test-ckpt", device="cuda:0", precision="mixed", cache_device="cpu")
             self.assertEqual(sam.precision, "mixed")
             self.assertEqual(tiny_sam.image_encoder.conv.weight.dtype, torch.float16)
@@ -687,7 +687,7 @@ class MedSamOptimizationTests(unittest.TestCase):
         # Simulate a non-CPU embedding returned by encoder to verify CPU offload path.
         fake_emb = torch.ones(1, 256, 64, 64, dtype=torch.float16)
         with patch.object(sam, "_encode_normalized", return_value=fake_emb), \
-             patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px), \
+             patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px), \
              patch.object(torch.cuda, "empty_cache", side_effect=AssertionError("empty_cache must not be called")):
             offloaded = sam._store_cached_embedding(fake_emb)
             self.assertEqual(offloaded.device.type, "cpu")
@@ -978,7 +978,7 @@ class MedSamOptimizationTests(unittest.TestCase):
 
         with patch.object(api_mod, "AI_SERVICE_TOKEN", token), \
              patch.object(api_mod, "fetch_image", side_effect=slow_for_cold), \
-             patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+             patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
             with model_cache.models_lock:
                 model_cache.active_models.clear()
                 model_cache.active_models[model_cache.MEDSAM_KEY] = {
@@ -1086,17 +1086,23 @@ class MedSamOptimizationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    all(find_spec(name) for name in ("torch", "numpy", "skimage", "scipy")),
-    "Run inside the AI image with PyTorch, scikit-image, and SciPy",
+    all(find_spec(name) for name in ("torch", "numpy", "scipy")),
+    "Run inside the AI image with PyTorch and SciPy",
 )
 class MedSamSciPyResizeTests(unittest.TestCase):
     def _ref_preprocess(self, pixels):
         import numpy as np
-        from skimage import transform
 
-        resized = transform.resize(
-            pixels, (1024, 1024), order=3, preserve_range=True, anti_aliasing=True
-        ).astype(np.uint8)
+        if find_spec("skimage") is not None:
+            from skimage import transform
+
+            resized = transform.resize(
+                pixels, (1024, 1024), order=3, preserve_range=True, anti_aliasing=True
+            ).astype(np.uint8)
+        else:
+            import medsam_model
+
+            resized = medsam_model._resize_pixels_scipy(pixels, 1)
         normalized = (resized - resized.min()) / np.clip(
             resized.max() - resized.min(), a_min=1e-8, a_max=None
         )
@@ -1143,11 +1149,13 @@ class MedSamSciPyResizeTests(unittest.TestCase):
         cases["low_contrast_gray"] = np.stack([lg, lg, lg], axis=-1)
         cases["low_contrast_rgb"] = rng.integers(100, 107, (720, 540, 3), dtype=np.uint8)
 
-        with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4"}):
+        with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4"}):
             for name, pixels in cases.items():
                 ref_u8, ref_norm = self._ref_preprocess(pixels)
                 got_u8 = medsam_model._resize_pixels(pixels)
                 got_norm = medsam_model.MedSAM._preprocess_pixels(pixels)
+                self.assertEqual(got_u8.shape, (1024, 1024, 3))
+                self.assertEqual(got_u8.dtype, np.uint8)
                 self.assertTrue(
                     np.array_equal(got_u8, ref_u8),
                     f"Resized pixel mismatch on {name}: max_diff={np.max(np.abs(got_u8.astype(np.int16) - ref_u8.astype(np.int16)))}",
@@ -1156,55 +1164,38 @@ class MedSamSciPyResizeTests(unittest.TestCase):
                     np.array_equal(got_norm, ref_norm),
                     f"Normalized mismatch on {name}",
                 )
+                self.assertGreaterEqual(float(got_norm.min()), 0.0)
+                self.assertLessEqual(float(got_norm.max()), 1.0)
+                if name.startswith("const_"):
+                    self.assertLessEqual(
+                        int(np.max(np.abs(got_u8.astype(np.int16) - pixels[0, 0].astype(np.int16)))),
+                        1,
+                    )
 
-    def test_resize_1024_skips_compute_and_env_switching(self):
+    def test_resize_1024_skips_compute_and_worker_counts_match(self):
         import numpy as np
         import medsam_model
 
         img_1024 = np.random.default_rng(7).integers(0, 256, (1024, 1024, 3), dtype=np.uint8)
         with patch.object(medsam_model.ndi, "gaussian_filter1d", side_effect=AssertionError("must skip")) as g1, \
              patch.object(medsam_model.ndi, "spline_filter1d", side_effect=AssertionError("must skip")) as s1, \
-             patch.object(medsam_model.ndi, "map_coordinates", side_effect=AssertionError("must skip")) as mc, \
-             patch.object(medsam_model.transform, "resize", side_effect=AssertionError("must skip")) as tr:
+             patch.object(medsam_model.ndi, "map_coordinates", side_effect=AssertionError("must skip")) as mc:
             out = medsam_model._resize_pixels(img_1024)
             self.assertTrue(np.array_equal(out, img_1024))
             self.assertIsNot(out, img_1024)
             g1.assert_not_called()
             s1.assert_not_called()
             mc.assert_not_called()
-            tr.assert_not_called()
 
         sample = np.random.default_rng(9).integers(0, 256, (300, 400, 3), dtype=np.uint8)
         ref_u8, _ = self._ref_preprocess(sample)
 
-        with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "skimage"}):
-            with patch.object(medsam_model.transform, "resize", wraps=medsam_model.transform.resize) as spy_resize:
-                out_sk = medsam_model._resize_pixels(sample)
-                spy_resize.assert_called_once()
-                self.assertTrue(np.array_equal(out_sk, ref_u8))
-
         for workers in ("1", "2", "4"):
-            with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": workers}):
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": workers}):
                 out_sp = medsam_model._resize_pixels(sample)
                 self.assertTrue(np.array_equal(out_sp, ref_u8))
                 if int(workers) > 1:
                     self.assertEqual(medsam_model._resize_pool_workers, int(workers))
-
-    def test_scipy_recoverable_error_falls_back_to_skimage_with_warning(self):
-        import numpy as np
-        import medsam_model
-
-        sample = np.random.default_rng(11).integers(0, 256, (256, 320, 3), dtype=np.uint8)
-        ref_u8, _ = self._ref_preprocess(sample)
-
-        with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy"}), \
-             patch.object(medsam_model, "_resize_pixels_scipy", side_effect=RuntimeError("boom")), \
-             patch.object(medsam_model.transform, "resize", wraps=medsam_model.transform.resize) as spy_resize:
-            with self.assertLogs(medsam_model.logger, level="WARNING") as cm:
-                out = medsam_model._resize_pixels(sample)
-            spy_resize.assert_called_once()
-            self.assertTrue(any("fallback" in msg.lower() for msg in cm.output))
-            self.assertTrue(np.array_equal(out, ref_u8))
 
     def test_concurrent_preprocess_gate_and_multithread_consistency(self):
         import time
@@ -1319,10 +1310,10 @@ class MedSamSciPyResizeTests(unittest.TestCase):
         # Bit-for-bit equality: fastpath ON == fastpath OFF == skimage.transform.resize
         for name, pixels in cases.items():
             ref_u8, ref_norm = self._ref_preprocess(pixels)
-            with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": "false"}):
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": "false"}):
                 off_u8 = medsam_model._resize_pixels(pixels)
                 off_norm = medsam_model.MedSAM._preprocess_pixels(pixels)
-            with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": "true"}):
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": "true"}):
                 on_u8 = medsam_model._resize_pixels(pixels)
                 on_norm = medsam_model.MedSAM._preprocess_pixels(pixels)
             self.assertTrue(np.array_equal(on_u8, off_u8), f"fastpath ON vs OFF mismatch on {name}")
@@ -1339,7 +1330,7 @@ class MedSamSciPyResizeTests(unittest.TestCase):
                 recorded.append((arr.ndim, kwargs.get("axis")))
                 return orig_spline(arr, *args, **kwargs)
 
-            with patch.dict(os.environ, {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": fastpath_flag}), \
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_GRAYSCALE_FASTPATH": fastpath_flag}), \
                  patch.object(medsam_model.ndi, "spline_filter1d", side_effect=_spy):
                 medsam_model._resize_pixels(pixels)
             return {axis: {ndim for ndim, a in recorded if a == axis} for axis in (0, 1, 2)}

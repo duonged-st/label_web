@@ -314,28 +314,3 @@ test('Health returns 200 degraded when AI Service is down and 503 when MongoDB/M
   assert.equal(healthDown.status, 503);
   assert.equal((await healthDown.json()).status, 'unhealthy');
 });
-
-test('Prometheus /metrics exposes HTTP, dependency and MedSAM queue metrics and honors optional METRICS_TOKEN', async (t) => {
-  const origin = await startTestApp(t, {
-    checkMongo: () => true,
-    checkMinio: async () => true,
-    checkAiService: async () => 'up'
-  });
-
-  await fetch(`${origin}/api/health`);
-  const metricsRes = await fetch(`${origin}/metrics`);
-  assert.equal(metricsRes.status, 200);
-  const body = await metricsRes.text();
-  assert.match(body, /labelweb_http_requests_total/);
-  assert.match(body, /labelweb_http_request_duration_seconds/);
-  assert.match(body, /labelweb_medsam_queue_waiting/);
-  assert.match(body, /labelweb_medsam_queue_running/);
-  assert.match(body, /labelweb_dependency_up\{dependency="mongodb"\} 1/);
-
-  process.env.METRICS_TOKEN = 'secret-metrics-token-32chars-minimum';
-  t.after(() => { delete process.env.METRICS_TOKEN; });
-  assert.equal((await fetch(`${origin}/metrics`)).status, 401);
-  assert.equal((await fetch(`${origin}/metrics`, {
-    headers: { Authorization: 'Bearer secret-metrics-token-32chars-minimum' }
-  })).status, 200);
-});

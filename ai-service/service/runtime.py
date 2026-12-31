@@ -192,9 +192,7 @@ def get_minio_client(reconnect: bool = True):
     if Minio is None or not MINIO_ACCESS_KEY or not MINIO_SECRET_KEY:
         return None
     with _minio_lock:
-        if minio_client is not None and not reconnect:
-            return minio_client
-        if minio_client is not None and reconnect:
+        if minio_client is not None:
             return minio_client
         _minio_endpoint_str = f"{MINIO_ENDPOINT}:{MINIO_PORT}"
         try:

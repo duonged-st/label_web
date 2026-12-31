@@ -144,7 +144,7 @@ class MemoryTrimTests(unittest.TestCase):
             model_cache.preload_medsam()
             self.assertEqual(fake_trim.call_count, 1)
 
-        if _has_specs("flask", "torch", "numpy", "skimage"):
+        if _has_specs("flask", "torch", "numpy", "scipy"):
             from flask import Flask
             from service import api as api_mod
 
@@ -680,8 +680,8 @@ print("OK")
 
 
 @unittest.skipUnless(
-    _has_specs("torch", "numpy", "skimage", "scipy", "flask"),
-    "Run inside AI image with torch, numpy, skimage, scipy, flask",
+    _has_specs("torch", "numpy", "scipy", "flask"),
+    "Run inside AI image with torch, numpy, scipy, flask",
 )
 class ExifAndLowMemResizeTests(unittest.TestCase):
     def _make_exif_image_bytes(self, orientation: int) -> bytes:
@@ -720,7 +720,7 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
         model.eval.return_value = model
 
         with patch.object(medsam_model, "build_sam_vit_b", return_value=build_ret), \
-             patch.object(medsam_model.transform, "resize", side_effect=lambda px, *a, **kw: px):
+             patch.object(medsam_model, "_resize_pixels", side_effect=lambda px: px):
             sam = medsam_model.MedSAM("test-ckpt", device="cpu")
 
             for orientation in range(1, 9):
@@ -747,8 +747,12 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
 
     def test_low_mem_resize_bit_exact_edges_odd_extreme_and_sizes(self):
         import numpy as np
-        from skimage import transform
         import medsam_model
+
+        has_skimage = _has_specs("skimage")
+        transform = None
+        if has_skimage:
+            from skimage import transform
 
         rng = np.random.default_rng(20261228)
         cases = {}
@@ -804,31 +808,25 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
         cases["gray_2d_1501x999"] = rng.integers(0, 256, (1501, 999), dtype=np.uint8)
 
         for name, pixels in cases.items():
-            # Compare low-mem ON vs low-mem OFF on all cases (and vs skimage on <= 2051^2 + 4K gray)
-            with patch.dict(
-                os.environ,
-                {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_RESIZE_LOW_MEM": "false"},
-            ):
+            # Compare workers=4 vs workers=1 on all cases (and vs skimage when installed)
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "1"}):
                 old_u8 = medsam_model._resize_pixels(pixels)
                 old_norm = medsam_model.MedSAM._preprocess_pixels(pixels)
 
-            with patch.dict(
-                os.environ,
-                {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_RESIZE_LOW_MEM": "true"},
-            ):
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4"}):
                 new_u8 = medsam_model._resize_pixels(pixels)
                 new_norm = medsam_model.MedSAM._preprocess_pixels(pixels)
 
             self.assertTrue(
                 np.array_equal(new_u8, old_u8),
-                f"low_mem u8 mismatch on {name}: max_diff={np.max(np.abs(new_u8.astype(np.int16) - old_u8.astype(np.int16)))}",
+                f"resize u8 mismatch on {name}: max_diff={np.max(np.abs(new_u8.astype(np.int16) - old_u8.astype(np.int16)))}",
             )
             self.assertTrue(
                 np.array_equal(new_norm, old_norm),
-                f"low_mem norm mismatch on {name}",
+                f"resize norm mismatch on {name}",
             )
 
-            if name in ("gray_strip_edges_2048", "gray_2048x2048", "rgb_2048x2048", "gray_1501x999", "gray_500x3000", "gray_3000x500", "gray_2d_1501x999", "near_gray_1px_1280", "const_0", "const_255"):
+            if has_skimage and name in ("gray_strip_edges_2048", "gray_2048x2048", "rgb_2048x2048", "gray_1501x999", "gray_500x3000", "gray_3000x500", "gray_2d_1501x999", "near_gray_1px_1280", "const_0", "const_255"):
                 ref_u8 = transform.resize(
                     pixels, (1024, 1024), order=3, preserve_range=True, anti_aliasing=True
                 ).astype(np.uint8)
@@ -848,10 +846,7 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
             else:
                 px = rng.integers(0, 256, (1100, 1280, 3), dtype=np.uint8)
             inputs.append(px)
-            with patch.dict(
-                os.environ,
-                {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_RESIZE_LOW_MEM": "false"},
-            ):
+            with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4"}):
                 refs.append(medsam_model._resize_pixels(px))
 
         errors = []
@@ -860,10 +855,7 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
         def worker(idx):
             try:
                 barrier.wait()
-                with patch.dict(
-                    os.environ,
-                    {"MEDSAM_RESIZE_BACKEND": "scipy", "MEDSAM_RESIZE_WORKERS": "4", "MEDSAM_RESIZE_LOW_MEM": "true"},
-                ):
+                with patch.dict(os.environ, {"MEDSAM_RESIZE_WORKERS": "4"}):
                     got = medsam_model._resize_pixels(inputs[idx])
                 if not np.array_equal(got, refs[idx]):
                     errors.append(f"idx={idx} mismatch")

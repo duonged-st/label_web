@@ -46,7 +46,7 @@ def _medsam_cold_concurrency() -> int:
 
 
 MEDSAM_KEY = "builtin:medsam"
-MEDSAM_CHECKPOINT = os.getenv("MEDSAM_CHECKPOINT", "/models/medsam_vit_b.pth")
+MEDSAM_CHECKPOINT = os.getenv("MEDSAM_CHECKPOINT") or "/models/medsam_vit_b.pth"
 medsam_gate = threading.BoundedSemaphore(_medsam_cold_concurrency())
 medsam_state: Dict[str, Any] = {"status": "loading", "error": None}
 
@@ -376,14 +376,7 @@ def preload_medsam() -> None:
         medsam_state.update(status="loading", error=None)
 
     try:
-        def _on_weight_status(status: str) -> None:
-            with models_lock:
-                medsam_state.update(status=status, error=None)
-
-        checkpoint_path = ensure_medsam_checkpoint(
-            MEDSAM_CHECKPOINT,
-            status_callback=_on_weight_status,
-        )
+        checkpoint_path = ensure_medsam_checkpoint(MEDSAM_CHECKPOINT)
 
         from medsam_model import MedSAM
 

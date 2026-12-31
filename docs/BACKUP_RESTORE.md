@@ -18,7 +18,7 @@ Trong LabelWeb, dữ liệu dự án nằm ở hai nơi liên kết chặt chẽ
 - **Khi Restore:** luôn **phục hồi các bucket MinIO trước**, sau đó mới chạy **`mongorestore --drop`** vào MongoDB.
 - Sau khi restore xong, khởi động lại container `backend` để hàm `reconcileInterruptedApprovals` đối soát lại mọi giao dịch duyệt Final Mask (nếu có).
 
-> **Trọng số MedSAM** đã có sẵn trong image AI mới. Khi khôi phục ngoại tuyến, giữ một bản image tương ứng. Nếu dùng trọng số tùy chỉnh hoặc image cũ, hãy sao lưu riêng checkpoint cùng cấu hình SHA-256. Giữ nguyên volume `medsam_models` và thư mục `ai-service/models` hiện có. Các model Classification do người dùng tải lên vẫn cần sao lưu cùng MinIO.
+> **Trọng số MedSAM** đã được đóng gói sẵn trong image AI. Các model Classification do người dùng tải lên vẫn cần sao lưu cùng MinIO.
 
 ---
 
@@ -67,7 +67,7 @@ Mỗi snapshot được lưu trong `${LABELWEB_BACKUP_DIR}/snapshots/<YYYYMMDDTH
 - `labelweb-backup-<id>.tar.gz.enc` (hoặc `.tar.gz` nếu không bật mã hóa)
 - `SHA256SUMS` (checksum SHA-256 của archive)
 - `metadata.json` (thống kê số document MongoDB và số object từng bucket MinIO)
-- Log lưu tại `${LABELWEB_BACKUP_DIR}/logs/backup.log` (tự xoay vòng khi > 5 MiB) và chỉ số Prometheus ghi ra volume `backup_metrics`.
+- Log lưu tại `${LABELWEB_BACKUP_DIR}/logs/backup.log` (tự xoay vòng khi > 5 MiB).
 
 ---
 

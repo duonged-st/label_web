@@ -3,7 +3,6 @@ set -euo pipefail
 
 BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
 BACKUP_LOG_FILE="${BACKUP_LOG_FILE:-${BACKUP_ROOT}/logs/backup.log}"
-BACKUP_METRICS_DIR="${BACKUP_METRICS_DIR:-/metrics-textfile}"
 BACKUP_LOG_MAX_BYTES="${BACKUP_LOG_MAX_BYTES:-5242880}"
 
 rotate_log_if_needed() {
@@ -101,43 +100,4 @@ configure_mc_alias() {
   MC_CONFIG_DIR="$(mktemp -d)"
   chmod 700 "$MC_CONFIG_DIR"
   mc_cmd alias set labelweb "${scheme}://${host_port}" "$access_key" "$secret_key" --api S3v4 >/dev/null
-}
-
-write_backup_metrics() {
-  local status="$1"
-  local duration_sec="$2"
-  local size_bytes="$3"
-  local prom_file="${BACKUP_METRICS_DIR}/labelweb_backup.prom"
-  local now_ts
-  now_ts="$(date +%s)"
-
-  mkdir -p "$BACKUP_METRICS_DIR" 2>/dev/null || return 0
-
-  local last_success_ts="0"
-  if [[ "$status" == "1" ]]; then
-    last_success_ts="$now_ts"
-  elif [[ -f "$prom_file" ]]; then
-    last_success_ts="$(awk '/^labelweb_backup_last_success_timestamp_seconds / { print $2; exit }' "$prom_file" 2>/dev/null || echo 0)"
-    [[ -z "$last_success_ts" ]] && last_success_ts="0"
-  fi
-
-  local tmp_file="${prom_file}.tmp.$$"
-  cat > "$tmp_file" <<EOF
-# HELP labelweb_backup_last_run_timestamp_seconds Unix timestamp of the last backup run
-# TYPE labelweb_backup_last_run_timestamp_seconds gauge
-labelweb_backup_last_run_timestamp_seconds ${now_ts}
-# HELP labelweb_backup_last_success_timestamp_seconds Unix timestamp of the last successful backup
-# TYPE labelweb_backup_last_success_timestamp_seconds gauge
-labelweb_backup_last_success_timestamp_seconds ${last_success_ts}
-# HELP labelweb_backup_last_status Status of the last backup run (1 = success, 0 = failure)
-# TYPE labelweb_backup_last_status gauge
-labelweb_backup_last_status ${status}
-# HELP labelweb_backup_last_duration_seconds Duration in seconds of the last backup run
-# TYPE labelweb_backup_last_duration_seconds gauge
-labelweb_backup_last_duration_seconds ${duration_sec}
-# HELP labelweb_backup_last_size_bytes Archive size in bytes of the last backup
-# TYPE labelweb_backup_last_size_bytes gauge
-labelweb_backup_last_size_bytes ${size_bytes}
-EOF
-  mv -f "$tmp_file" "$prom_file"
 }

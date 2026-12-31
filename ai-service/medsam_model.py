@@ -13,21 +13,14 @@ from contextlib import contextmanager
 import numpy as np
 import torch
 import torch.nn.functional as F
-from skimage import transform
-
-try:
-    from scipy import ndimage as ndi
-except Exception:
-    ndi = None
+from scipy import ndimage as ndi
 
 from medsam_vendor import build_sam_vit_b
 from service.memory_trim import track_activity
 
 logger = logging.getLogger(__name__)
 
-_TRUTHY_FLAGS = {"1", "true", "yes", "on"}
 _FALSY_FLAGS = {"0", "false", "no", "off"}
-_VALID_RESIZE_BACKENDS = {"scipy", "skimage"}
 _VALID_PRECISIONS = {"fp32", "mixed", "fp16"}
 _VALID_CACHE_DEVICES = {"cpu", "gpu"}
 _TARGET_SIZE = 1024
@@ -43,25 +36,32 @@ _resize_pool = None
 _resize_pool_workers = 0
 
 
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name, "true" if default else "false").strip().lower()
+    return raw not in _FALSY_FLAGS
+
+
+def _parse_choice(raw: str, valid: set, default: str, label: str) -> str:
+    value = str(raw).strip().lower()
+    if not value:
+        return default
+    if value in valid:
+        return value
+    logger.warning(
+        "[MedSAM] Giá trị %s='%s' không hợp lệ; dùng mặc định '%s'.",
+        label,
+        value,
+        default,
+    )
+    return default
+
+
 def _is_warmup_enabled() -> bool:
-    raw = os.getenv("MEDSAM_WARMUP_ENABLED", "true").strip().lower()
-    if raw in _FALSY_FLAGS:
-        return False
-    return raw in _TRUTHY_FLAGS or True
+    return _env_bool("MEDSAM_WARMUP_ENABLED", True)
 
 
 def _is_grayscale_fastpath_enabled() -> bool:
-    raw = os.getenv("MEDSAM_GRAYSCALE_FASTPATH", "true").strip().lower()
-    if raw in _FALSY_FLAGS:
-        return False
-    return raw in _TRUTHY_FLAGS or True
-
-
-def _is_resize_low_mem_enabled() -> bool:
-    raw = os.getenv("MEDSAM_RESIZE_LOW_MEM", "true").strip().lower()
-    if raw in _FALSY_FLAGS:
-        return False
-    return raw in _TRUTHY_FLAGS or True
+    return _env_bool("MEDSAM_GRAYSCALE_FASTPATH", True)
 
 
 def _min_warmup_free_vram_mb() -> float:
@@ -72,41 +72,22 @@ def _min_warmup_free_vram_mb() -> float:
         return 1536.0
 
 
-def _resize_backend() -> str:
-    raw = os.getenv("MEDSAM_RESIZE_BACKEND", "scipy").strip().lower()
-    if raw in _VALID_RESIZE_BACKENDS:
-        return raw
-    logger.warning(
-        "[MedSAM] Giá trị MEDSAM_RESIZE_BACKEND='%s' không hợp lệ; dùng mặc định 'scipy'.",
-        raw,
-    )
-    return "scipy"
-
-
 def _medsam_precision() -> str:
-    raw = os.getenv("MEDSAM_PRECISION", "").strip().lower()
-    if not raw:
-        return "mixed"
-    if raw in _VALID_PRECISIONS:
-        return raw
-    logger.warning(
-        "[MedSAM] Giá trị MEDSAM_PRECISION='%s' không hợp lệ; dùng mặc định 'mixed'.",
-        raw,
+    return _parse_choice(
+        os.getenv("MEDSAM_PRECISION", ""),
+        _VALID_PRECISIONS,
+        "mixed",
+        "MEDSAM_PRECISION",
     )
-    return "mixed"
 
 
 def _embedding_cache_device() -> str:
-    raw = os.getenv("MEDSAM_EMBEDDING_CACHE_DEVICE", "").strip().lower()
-    if not raw:
-        return "cpu"
-    if raw in _VALID_CACHE_DEVICES:
-        return raw
-    logger.warning(
-        "[MedSAM] Giá trị MEDSAM_EMBEDDING_CACHE_DEVICE='%s' không hợp lệ; dùng mặc định 'cpu'.",
-        raw,
+    return _parse_choice(
+        os.getenv("MEDSAM_EMBEDDING_CACHE_DEVICE", ""),
+        _VALID_CACHE_DEVICES,
+        "cpu",
+        "MEDSAM_EMBEDDING_CACHE_DEVICE",
     )
-    return "cpu"
 
 
 def _resize_workers() -> int:
@@ -239,10 +220,69 @@ def _run_parallel(pool, fn, ranges) -> None:
     list(pool.map(fn, ranges))
 
 
-def _resize_pixels_skimage(pixels: np.ndarray) -> np.ndarray:
-    return transform.resize(
-        pixels, (_TARGET_SIZE, _TARGET_SIZE), order=3, preserve_range=True, anti_aliasing=True
-    ).astype(np.uint8)
+def _prefilter_xy(arr: np.ndarray, sy: float, sx: float, pool, col_ranges, row_ranges) -> None:
+    if arr.ndim == 2:
+        if sy > 0.0:
+            _run_parallel(
+                pool,
+                lambda r: ndi.gaussian_filter1d(
+                    arr[:, r[0]:r[1]], sy, axis=0, mode="mirror", cval=0.0, output=arr[:, r[0]:r[1]]
+                ),
+                col_ranges,
+            )
+        if sx > 0.0:
+            _run_parallel(
+                pool,
+                lambda r: ndi.gaussian_filter1d(
+                    arr[r[0]:r[1], :], sx, axis=1, mode="mirror", cval=0.0, output=arr[r[0]:r[1], :]
+                ),
+                row_ranges,
+            )
+        _run_parallel(
+            pool,
+            lambda r: ndi.spline_filter1d(
+                arr[:, r[0]:r[1]], order=3, axis=0, mode="mirror", output=arr[:, r[0]:r[1]]
+            ),
+            col_ranges,
+        )
+        _run_parallel(
+            pool,
+            lambda r: ndi.spline_filter1d(
+                arr[r[0]:r[1], :], order=3, axis=1, mode="mirror", output=arr[r[0]:r[1], :]
+            ),
+            row_ranges,
+        )
+    else:
+        if sy > 0.0:
+            _run_parallel(
+                pool,
+                lambda r: ndi.gaussian_filter1d(
+                    arr[:, r[0]:r[1], :], sy, axis=0, mode="mirror", cval=0.0, output=arr[:, r[0]:r[1], :]
+                ),
+                col_ranges,
+            )
+        if sx > 0.0:
+            _run_parallel(
+                pool,
+                lambda r: ndi.gaussian_filter1d(
+                    arr[r[0]:r[1], :, :], sx, axis=1, mode="mirror", cval=0.0, output=arr[r[0]:r[1], :, :]
+                ),
+                row_ranges,
+            )
+        _run_parallel(
+            pool,
+            lambda r: ndi.spline_filter1d(
+                arr[:, r[0]:r[1], :], order=3, axis=0, mode="mirror", output=arr[:, r[0]:r[1], :]
+            ),
+            col_ranges,
+        )
+        _run_parallel(
+            pool,
+            lambda r: ndi.spline_filter1d(
+                arr[r[0]:r[1], :, :], order=3, axis=1, mode="mirror", output=arr[r[0]:r[1], :, :]
+            ),
+            row_ranges,
+        )
 
 
 def _is_exact_grayscale_rgb(pixels: np.ndarray, pool, row_ranges) -> bool:
@@ -286,74 +326,29 @@ def _resize_pixels_scipy(pixels: np.ndarray, workers: int) -> np.ndarray:
     row_ranges = _split_ranges(h, workers)
     out_ranges = _split_ranges(_TARGET_SIZE, workers)
 
-    low_mem = _is_resize_low_mem_enabled()
-
     # Only true 2D arrays take the 2D path; 3-channel images (including grayscale RGB)
     # must run the exact 3D axis-2 cubic spline and map_coordinates to match skimage bit-for-bit.
     if pixels.ndim == 2:
         gmin = float(pixels.min())
         gmax = float(pixels.max())
         plane = pixels.astype(np.float64, copy=True)
-        if sy > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    plane[:, r[0]:r[1]], sy, axis=0, mode="mirror", cval=0.0, output=plane[:, r[0]:r[1]]
-                ),
-                col_ranges,
-            )
-        if sx > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    plane[r[0]:r[1], :], sx, axis=1, mode="mirror", cval=0.0, output=plane[r[0]:r[1], :]
-                ),
-                row_ranges,
-            )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                plane[:, r[0]:r[1]], order=3, axis=0, mode="mirror", output=plane[:, r[0]:r[1]]
-            ),
-            col_ranges,
-        )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                plane[r[0]:r[1], :], order=3, axis=1, mode="mirror", output=plane[r[0]:r[1], :]
-            ),
-            row_ranges,
-        )
+        _prefilter_xy(plane, sy, sx, pool, col_ranges, row_ranges)
         out2d = np.empty((_TARGET_SIZE, _TARGET_SIZE), dtype=np.float64)
 
-        if low_mem:
-            def _eval_band_2d(r):
-                y0, y1 = r
-                max_bh = min(_STRIP_ROWS, y1 - y0)
-                coords = np.empty((2, max_bh, _TARGET_SIZE), dtype=np.float64)
-                coords[1] = xs[None, :]
-                for s0 in range(y0, y1, _STRIP_ROWS):
-                    s1 = min(y1, s0 + _STRIP_ROWS)
-                    bh = s1 - s0
-                    c_view = coords[:, :bh, :]
-                    c_view[0] = ys[s0:s1, None]
-                    ndi.map_coordinates(
-                        plane,
-                        c_view,
-                        output=out2d[s0:s1, :],
-                        order=3,
-                        mode="mirror",
-                        cval=0.0,
-                        prefilter=False,
-                    )
-        else:
-            def _eval_band_2d(r):
-                y0, y1 = r
-                yy, xx = np.meshgrid(ys[y0:y1], xs, indexing="ij")
+        def _eval_band_2d(r):
+            y0, y1 = r
+            max_bh = min(_STRIP_ROWS, y1 - y0)
+            coords = np.empty((2, max_bh, _TARGET_SIZE), dtype=np.float64)
+            coords[1] = xs[None, :]
+            for s0 in range(y0, y1, _STRIP_ROWS):
+                s1 = min(y1, s0 + _STRIP_ROWS)
+                bh = s1 - s0
+                c_view = coords[:, :bh, :]
+                c_view[0] = ys[s0:s1, None]
                 ndi.map_coordinates(
                     plane,
-                    (yy, xx),
-                    output=out2d[y0:y1, :],
+                    c_view,
+                    output=out2d[s0:s1, :],
                     order=3,
                     mode="mirror",
                     cval=0.0,
@@ -376,134 +371,66 @@ def _resize_pixels_scipy(pixels: np.ndarray, workers: int) -> np.ndarray:
         gmin = float(pixels[:, :, 0].min())
         gmax = float(pixels[:, :, 0].max())
         plane = pixels[:, :, 0].astype(np.float64, copy=True)
-        if sy > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    plane[:, r[0]:r[1]], sy, axis=0, mode="mirror", cval=0.0, output=plane[:, r[0]:r[1]]
-                ),
-                col_ranges,
-            )
-        if sx > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    plane[r[0]:r[1], :], sx, axis=1, mode="mirror", cval=0.0, output=plane[r[0]:r[1], :]
-                ),
-                row_ranges,
-            )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                plane[:, r[0]:r[1]], order=3, axis=0, mode="mirror", output=plane[:, r[0]:r[1]]
-            ),
-            col_ranges,
-        )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                plane[r[0]:r[1], :], order=3, axis=1, mode="mirror", output=plane[r[0]:r[1], :]
-            ),
-            row_ranges,
-        )
+        _prefilter_xy(plane, sy, sx, pool, col_ranges, row_ranges)
         channels = 3
-        if low_mem:
-            cs = np.arange(channels, dtype=np.float64)
-            out = np.empty((_TARGET_SIZE, _TARGET_SIZE, channels), dtype=np.float64)
+        cs = np.arange(channels, dtype=np.float64)
+        out = np.empty((_TARGET_SIZE, _TARGET_SIZE, channels), dtype=np.float64)
 
-            def _eval_gray_chunk(r):
-                y0, y1 = r
-                strips = []
-                max_slab_h = 0
-                max_bh = 0
-                for s0 in range(y0, y1, _STRIP_ROWS):
-                    s1 = min(y1, s0 + _STRIP_ROWS)
-                    if h < 16:
-                        k_min, k_max = 0, h - 1
-                    else:
-                        k_min = max(0, int(math.floor(ys[s0])) - 2)
-                        k_max = min(h - 1, int(math.floor(ys[s1 - 1])) + 3)
-                        if k_max == h - 1:
-                            k_min = min(k_min, max(0, h - 4))
-                    strips.append((s0, s1, k_min, k_max))
-                    max_slab_h = max(max_slab_h, k_max - k_min + 1)
-                    max_bh = max(max_bh, s1 - s0)
-
-                slab_buf = np.empty((max_slab_h, w, channels), dtype=np.float64)
-                coords = np.empty((3, max_bh, _TARGET_SIZE, channels), dtype=np.float64)
-                coords[1] = xs[None, :, None]
-                coords[2] = cs[None, None, :]
-
-                for s0, s1, k_min, k_max in strips:
-                    slab_h = k_max - k_min + 1
-                    bh = s1 - s0
-                    slab = slab_buf[:slab_h]
-                    slab[:, :, :] = plane[k_min:k_max + 1, :, None]
-                    ndi.spline_filter1d(slab, order=3, axis=2, mode="mirror", output=slab)
-                    c_view = coords[:, :bh, :, :]
-                    if k_min == 0:
-                        c_view[0] = ys[s0:s1, None, None]
-                    else:
-                        c_view[0] = (ys[s0:s1] - k_min)[:, None, None]
-                    ndi.map_coordinates(
-                        slab,
-                        c_view,
-                        output=out[s0:s1, :, :],
-                        order=3,
-                        mode="mirror",
-                        cval=0.0,
-                        prefilter=False,
-                    )
-
-            _run_parallel(pool, _eval_gray_chunk, out_ranges)
-            del plane
-            np.clip(out, gmin, gmax, out=out)
-            return out.astype(np.uint8)
-
-        arr = np.empty((h, w, channels), dtype=np.float64)
-
-        def _expand_band(r):
+        def _eval_gray_chunk(r):
             y0, y1 = r
-            arr[y0:y1, :, :] = plane[y0:y1, :, None]
+            strips = []
+            max_slab_h = 0
+            max_bh = 0
+            for s0 in range(y0, y1, _STRIP_ROWS):
+                s1 = min(y1, s0 + _STRIP_ROWS)
+                if h < 16:
+                    k_min, k_max = 0, h - 1
+                else:
+                    k_min = max(0, int(math.floor(ys[s0])) - 2)
+                    k_max = min(h - 1, int(math.floor(ys[s1 - 1])) + 3)
+                    if k_max == h - 1:
+                        k_min = min(k_min, max(0, h - 4))
+                strips.append((s0, s1, k_min, k_max))
+                max_slab_h = max(max_slab_h, k_max - k_min + 1)
+                max_bh = max(max_bh, s1 - s0)
 
-        _run_parallel(pool, _expand_band, row_ranges)
+            slab_buf = np.empty((max_slab_h, w, channels), dtype=np.float64)
+            coords = np.empty((3, max_bh, _TARGET_SIZE, channels), dtype=np.float64)
+            coords[1] = xs[None, :, None]
+            coords[2] = cs[None, None, :]
+
+            for s0, s1, k_min, k_max in strips:
+                slab_h = k_max - k_min + 1
+                bh = s1 - s0
+                slab = slab_buf[:slab_h]
+                slab[:, :, :] = plane[k_min:k_max + 1, :, None]
+                ndi.spline_filter1d(slab, order=3, axis=2, mode="mirror", output=slab)
+                c_view = coords[:, :bh, :, :]
+                if k_min == 0:
+                    c_view[0] = ys[s0:s1, None, None]
+                else:
+                    c_view[0] = (ys[s0:s1] - k_min)[:, None, None]
+                ndi.map_coordinates(
+                    slab,
+                    c_view,
+                    output=out[s0:s1, :, :],
+                    order=3,
+                    mode="mirror",
+                    cval=0.0,
+                    prefilter=False,
+                )
+
+        _run_parallel(pool, _eval_gray_chunk, out_ranges)
         del plane
-    else:
-        # Full 3D RGB exact path matching skimage.transform.resize bit-for-bit.
-        gmin = float(pixels.min())
-        gmax = float(pixels.max())
-        arr = pixels.astype(np.float64, copy=True)
-        channels = arr.shape[2]
-        if sy > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    arr[:, r[0]:r[1], :], sy, axis=0, mode="mirror", cval=0.0, output=arr[:, r[0]:r[1], :]
-                ),
-                col_ranges,
-            )
-        if sx > 0.0:
-            _run_parallel(
-                pool,
-                lambda r: ndi.gaussian_filter1d(
-                    arr[r[0]:r[1], :, :], sx, axis=1, mode="mirror", cval=0.0, output=arr[r[0]:r[1], :, :]
-                ),
-                row_ranges,
-            )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                arr[:, r[0]:r[1], :], order=3, axis=0, mode="mirror", output=arr[:, r[0]:r[1], :]
-            ),
-            col_ranges,
-        )
-        _run_parallel(
-            pool,
-            lambda r: ndi.spline_filter1d(
-                arr[r[0]:r[1], :, :], order=3, axis=1, mode="mirror", output=arr[r[0]:r[1], :, :]
-            ),
-            row_ranges,
-        )
+        np.clip(out, gmin, gmax, out=out)
+        return out.astype(np.uint8)
+
+    # Full 3D RGB exact path matching cubic spline + mirror boundary + Gaussian anti-aliasing.
+    gmin = float(pixels.min())
+    gmax = float(pixels.max())
+    arr = pixels.astype(np.float64, copy=True)
+    channels = arr.shape[2]
+    _prefilter_xy(arr, sy, sx, pool, col_ranges, row_ranges)
 
     _run_parallel(
         pool,
@@ -516,35 +443,21 @@ def _resize_pixels_scipy(pixels: np.ndarray, workers: int) -> np.ndarray:
     cs = np.arange(channels, dtype=np.float64)
     out = np.empty((_TARGET_SIZE, _TARGET_SIZE, channels), dtype=np.float64)
 
-    if low_mem:
-        def _eval_band_3d(r):
-            y0, y1 = r
-            max_bh = min(_STRIP_ROWS, y1 - y0)
-            coords = np.empty((3, max_bh, _TARGET_SIZE, channels), dtype=np.float64)
-            coords[1] = xs[None, :, None]
-            coords[2] = cs[None, None, :]
-            for s0 in range(y0, y1, _STRIP_ROWS):
-                s1 = min(y1, s0 + _STRIP_ROWS)
-                bh = s1 - s0
-                c_view = coords[:, :bh, :, :]
-                c_view[0] = ys[s0:s1, None, None]
-                ndi.map_coordinates(
-                    arr,
-                    c_view,
-                    output=out[s0:s1, :, :],
-                    order=3,
-                    mode="mirror",
-                    cval=0.0,
-                    prefilter=False,
-                )
-    else:
-        def _eval_band_3d(r):
-            y0, y1 = r
-            yy, xx, cc = np.meshgrid(ys[y0:y1], xs, cs, indexing="ij")
+    def _eval_band_3d(r):
+        y0, y1 = r
+        max_bh = min(_STRIP_ROWS, y1 - y0)
+        coords = np.empty((3, max_bh, _TARGET_SIZE, channels), dtype=np.float64)
+        coords[1] = xs[None, :, None]
+        coords[2] = cs[None, None, :]
+        for s0 in range(y0, y1, _STRIP_ROWS):
+            s1 = min(y1, s0 + _STRIP_ROWS)
+            bh = s1 - s0
+            c_view = coords[:, :bh, :, :]
+            c_view[0] = ys[s0:s1, None, None]
             ndi.map_coordinates(
                 arr,
-                (yy, xx, cc),
-                output=out[y0:y1, :, :],
+                c_view,
+                output=out[s0:s1, :, :],
                 order=3,
                 mode="mirror",
                 cval=0.0,
@@ -560,15 +473,7 @@ def _resize_pixels_scipy(pixels: np.ndarray, workers: int) -> np.ndarray:
 def _resize_pixels(pixels: np.ndarray) -> np.ndarray:
     if pixels.shape[:2] == (_TARGET_SIZE, _TARGET_SIZE):
         return pixels.copy()
-    if _resize_backend() == "scipy" and ndi is not None:
-        try:
-            return _resize_pixels_scipy(pixels, _resize_workers())
-        except Exception as exc:
-            logger.warning(
-                "[MedSAM] SciPy resize gặp lỗi, tự động fallback về skimage: %s",
-                exc,
-            )
-    return _resize_pixels_skimage(pixels)
+    return _resize_pixels_scipy(pixels, _resize_workers())
 
 
 class SizeMismatchError(ValueError):
@@ -585,18 +490,12 @@ class MedSAM:
             device = "cuda:0" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
 
-        raw_precision = (
-            precision if precision is not None else _medsam_precision()
+        requested_precision = _parse_choice(
+            precision if precision is not None else _medsam_precision(),
+            _VALID_PRECISIONS,
+            "mixed",
+            "precision",
         )
-        requested_precision = str(raw_precision).strip().lower()
-        if not requested_precision:
-            requested_precision = "mixed"
-        elif requested_precision not in _VALID_PRECISIONS:
-            logger.warning(
-                "[MedSAM] Giá trị precision='%s' không hợp lệ; dùng mặc định 'mixed'.",
-                requested_precision,
-            )
-            requested_precision = "mixed"
         if self.device.type != "cuda" and requested_precision != "fp32":
             logger.info(
                 "[MedSAM] Chạy trên CPU (%s): tự động dùng 'fp32' thay vì '%s'.",
@@ -607,18 +506,12 @@ class MedSAM:
         else:
             effective_precision = requested_precision
 
-        raw_cache_device = (
-            cache_device if cache_device is not None else _embedding_cache_device()
+        requested_cache_device = _parse_choice(
+            cache_device if cache_device is not None else _embedding_cache_device(),
+            _VALID_CACHE_DEVICES,
+            "cpu",
+            "cache_device",
         )
-        requested_cache_device = str(raw_cache_device).strip().lower()
-        if not requested_cache_device:
-            requested_cache_device = "cpu"
-        elif requested_cache_device not in _VALID_CACHE_DEVICES:
-            logger.warning(
-                "[MedSAM] Giá trị cache_device='%s' không hợp lệ; dùng mặc định 'cpu'.",
-                requested_cache_device,
-            )
-            requested_cache_device = "cpu"
         self.cache_device = "cpu" if self.device.type != "cuda" else requested_cache_device
         self.requested_precision = requested_precision
         self.precision = effective_precision
@@ -750,13 +643,10 @@ class MedSAM:
         r_min = resized.min()
         r_max = resized.max()
         denom = np.clip(r_max - r_min, a_min=1e-8, a_max=None)
-        if _is_resize_low_mem_enabled():
-            normalized = np.empty(resized.shape, dtype=np.float64)
-            np.subtract(resized, r_min, out=normalized, casting="unsafe")
-            del resized
-            np.divide(normalized, denom, out=normalized)
-            return normalized
-        normalized = (resized - r_min) / denom
+        normalized = np.empty(resized.shape, dtype=np.float64)
+        np.subtract(resized, r_min, out=normalized, casting="unsafe")
+        del resized
+        np.divide(normalized, denom, out=normalized)
         return normalized
 
     def _store_cached_embedding(self, embedding):

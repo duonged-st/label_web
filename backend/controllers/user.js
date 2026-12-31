@@ -61,30 +61,16 @@ const parseExplicitProjectPermissions = (rawPermissions, allowedProjectIds) => {
   return { map, error: null };
 };
 
-const parseConfirmedProjectIds = (rawConfirmedProjectIds) => {
-  if (rawConfirmedProjectIds === undefined) {
+const parseObjectIdListField = (raw, fieldName) => {
+  if (raw === undefined) {
     return { projectIds: [], error: null };
   }
-  if (!Array.isArray(rawConfirmedProjectIds)) {
-    return { projectIds: [], error: 'Danh sách confirmedProjectIds không hợp lệ.' };
+  if (!Array.isArray(raw)) {
+    return { projectIds: [], error: `Danh sách ${fieldName} không hợp lệ.` };
   }
-  const normalized = normalizeProjectIdList(rawConfirmedProjectIds);
+  const normalized = normalizeProjectIdList(raw);
   if (normalized.some((projectId) => !mongoose.isValidObjectId(projectId))) {
-    return { projectIds: [], error: 'Danh sách confirmedProjectIds chứa mã không hợp lệ.' };
-  }
-  return { projectIds: normalized, error: null };
-};
-
-const parseConfirmAllPartsProjectIds = (rawProjectIds) => {
-  if (rawProjectIds === undefined) {
-    return { projectIds: [], error: null };
-  }
-  if (!Array.isArray(rawProjectIds)) {
-    return { projectIds: [], error: 'Danh sách confirmAllPartsProjectIds không hợp lệ.' };
-  }
-  const normalized = normalizeProjectIdList(rawProjectIds);
-  if (normalized.some((projectId) => !mongoose.isValidObjectId(projectId))) {
-    return { projectIds: [], error: 'Danh sách confirmAllPartsProjectIds chứa mã không hợp lệ.' };
+    return { projectIds: [], error: `Danh sách ${fieldName} chứa mã không hợp lệ.` };
   }
   return { projectIds: normalized, error: null };
 };
@@ -288,7 +274,7 @@ router.post('/users', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: explicitPermValidation.error });
     }
 
-    const confirmAllValidation = parseConfirmAllPartsProjectIds(req.body?.confirmAllPartsProjectIds);
+    const confirmAllValidation = parseObjectIdListField(req.body?.confirmAllPartsProjectIds, 'confirmAllPartsProjectIds');
     if (confirmAllValidation.error) {
       return res.status(400).json({ message: confirmAllValidation.error });
     }
@@ -432,12 +418,12 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: explicitPermValidation.error });
     }
 
-    const confirmedValidation = parseConfirmedProjectIds(confirmedProjectIds);
+    const confirmedValidation = parseObjectIdListField(confirmedProjectIds, 'confirmedProjectIds');
     if (confirmedValidation.error) {
       return res.status(400).json({ message: confirmedValidation.error });
     }
 
-    const confirmAllValidation = parseConfirmAllPartsProjectIds(confirmAllPartsProjectIds);
+    const confirmAllValidation = parseObjectIdListField(confirmAllPartsProjectIds, 'confirmAllPartsProjectIds');
     if (confirmAllValidation.error) {
       return res.status(400).json({ message: confirmAllValidation.error });
     }

@@ -22,9 +22,8 @@ RUN python -c "from pathlib import Path; import site; print(*(path for directory
 
 # Only the official checkpoint, pinned by SHA-256. Keep this layer independent of app edits.
 COPY service/medsam_weights.py ./service/
-RUN python -c "from service.medsam_weights import BUNDLED_CHECKPOINT, ensure_medsam_checkpoint; ensure_medsam_checkpoint(BUNDLED_CHECKPOINT)" \
-    && chmod 0444 /opt/medsam/medsam_vit_b.pth \
-    && rm /opt/medsam/medsam_vit_b.pth.lock
+RUN python -c "from service.medsam_weights import BUNDLED_CHECKPOINT, download_medsam_checkpoint; download_medsam_checkpoint(BUNDLED_CHECKPOINT)" \
+    && chmod 0444 /opt/medsam/medsam_vit_b.pth
 
 LABEL org.labelweb.medsam.weights.source="https://doi.org/10.5281/zenodo.10689643" \
       org.labelweb.medsam.weights.authors="Jun Ma, Bo Wang" \

@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 
-@unittest.skipUnless(all(find_spec(name) for name in ("torch", "numpy", "skimage")),
-                     "Run inside the AI image with PyTorch and scikit-image")
+@unittest.skipUnless(all(find_spec(name) for name in ("torch", "numpy", "scipy")),
+                     "Run inside the AI image with PyTorch and SciPy")
 class MedSamLruTests(unittest.TestCase):
     def test_reuse_refresh_and_eviction(self):
         import torch
@@ -24,7 +24,7 @@ class MedSamLruTests(unittest.TestCase):
             image = Image.new("RGB", (8, 8), (index, 0, 255))
             return sam.predict(image, dict(x=x, y=0, width=4, height=4))["embeddingCached"]
 
-        with patch.object(medsam_model.transform, "resize", side_effect=lambda pixels, *a, **kw: pixels):
+        with patch.object(medsam_model, "_resize_pixels", side_effect=lambda pixels: pixels):
             self.assertFalse(predict(0))
             first = model.mask_decoder.call_args.kwargs["image_embeddings"]
             for i in range(1, 32):

@@ -3,7 +3,7 @@ minio>=7.0.0
 requests>=2.28.0
 Pillow>=9.0.0
 numpy>=1.26,<2
-scikit-image==0.24.0
+scipy>=1.11,<2
 protobuf>=4.25.8,<5
 
 # The base image supplies PyTorch and its CUDA 12 / cuDNN 9 runtime.

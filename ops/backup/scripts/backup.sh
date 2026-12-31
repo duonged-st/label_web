@@ -26,7 +26,6 @@ cleanup() {
     local end_ts duration
     end_ts="$(date +%s)"
     duration=$(( end_ts - START_TS ))
-    write_backup_metrics 0 "$duration" 0 || true
     log_error "Backup thất bại sau ${duration}s (exit=${exit_code})."
   fi
 }
@@ -206,5 +205,4 @@ done
 END_TS="$(date +%s)"
 DURATION=$(( END_TS - START_TS ))
 BACKUP_COMPLETED="true"
-write_backup_metrics 1 "$DURATION" "$ARCHIVE_SIZE"
 log_info "Backup thành công snapshot=${BACKUP_ID} encrypted=${ENCRYPTED} size=${ARCHIVE_SIZE}B duration=${DURATION}s pruned=${PRUNED}."

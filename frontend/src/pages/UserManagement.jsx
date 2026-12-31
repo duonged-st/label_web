@@ -10,17 +10,22 @@ const normalizeProjectId = (value) => {
   return /^[a-f0-9]{24}$/i.test(text) ? text.toLowerCase() : text;
 };
 
+const getEffectiveSplitRatios = (project) => {
+  const ratios = Array.isArray(project?.splitRatios)
+    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
+    : [];
+  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
+  if (ratios.length > 0 && ratioSum === 100) return ratios;
+  return Number(project?.splitPercent || 100) >= 100
+    ? [100]
+    : [Number(project.splitPercent), 100 - Number(project.splitPercent)];
+};
+
 const isSinglePartProject = (project) => {
   if (!project || project.splitPending) return false;
   const imagesPerPart = Number(project.imagesPerPart);
   if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
-  const ratios = Array.isArray(project.splitRatios)
-    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
-    : [];
-  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
-  const effectiveRatios = ratios.length > 0 && ratioSum === 100
-    ? ratios
-    : (Number(project.splitPercent || 100) >= 100 ? [100] : [Number(project.splitPercent), 100 - Number(project.splitPercent)]);
+  const effectiveRatios = getEffectiveSplitRatios(project);
   return effectiveRatios.length === 1 && effectiveRatios[0] === 100 && Number(project.partSequence || 0) <= 1;
 };
 
@@ -39,13 +44,7 @@ const getProjectPartIds = (project) => {
     return Array.from({ length: count }, (_, idx) => String(idx + 1));
   }
 
-  const ratios = Array.isArray(project?.splitRatios)
-    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
-    : [];
-  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
-  const effectiveRatios = ratios.length > 0 && ratioSum === 100
-    ? ratios
-    : (Number(project?.splitPercent || 100) >= 100 ? [100] : [Number(project?.splitPercent), 100 - Number(project?.splitPercent)]);
+  const effectiveRatios = getEffectiveSplitRatios(project);
   return effectiveRatios.length <= 1
     ? ['1']
     : Array.from({ length: effectiveRatios.length }, (_, idx) => String(idx + 1));
@@ -148,20 +147,24 @@ export default function UserManagement() {
     }
   };
 
-  const handleOpenAddModal = () => {
-    setIsAddingNew(true);
-    setEditingUser(null);
-    setFormUsername('');
+  const resetModalFields = () => {
     setFormPassword('');
-    setFormEmail('');
-    setFormRole('user');
-    setFormDatasets([]);
-    setInitialDatasets([]);
     setConfirmedProjectIds([]);
     setSelectedPartsByProject({});
     setInitialPartsByProject({});
     setConfirmAllPartsByProject({});
     setPartSelectionError('');
+  };
+
+  const handleOpenAddModal = () => {
+    setIsAddingNew(true);
+    setEditingUser(null);
+    setFormUsername('');
+    setFormEmail('');
+    setFormRole('user');
+    setFormDatasets([]);
+    setInitialDatasets([]);
+    resetModalFields();
     setShowModal(true);
   };
 
@@ -184,12 +187,7 @@ export default function UserManagement() {
   };
 
   const handleCloseModal = () => {
-    setFormPassword('');
-    setConfirmedProjectIds([]);
-    setSelectedPartsByProject({});
-    setInitialPartsByProject({});
-    setConfirmAllPartsByProject({});
-    setPartSelectionError('');
+    resetModalFields();
     setShowModal(false);
   };
 

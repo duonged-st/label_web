@@ -88,13 +88,4 @@ docker compose -f "$COMPOSE_FILE" pull "${UNIQUE_SERVICES[@]}"
 echo "Applying rollback for: ${UNIQUE_SERVICES[*]}..."
 docker compose -f "$COMPOSE_FILE" up -d --no-deps "${UNIQUE_SERVICES[@]}"
 
-echo "Waiting for health status..."
-for _ in $(seq 1 18); do
-  unhealthy="$(docker compose -f "$COMPOSE_FILE" ps --format json 2>/dev/null | grep -E '"Health":"(starting|unhealthy)"' || true)"
-  if [[ -z "$unhealthy" ]]; then
-    break
-  fi
-  sleep 5
-done
-
 docker compose -f "$COMPOSE_FILE" ps

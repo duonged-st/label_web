@@ -15,19 +15,20 @@ let cacheEpoch = null;
 let runningCached = null;
 const runningCold = new Set();
 const runningJoining = new Set();
-let queueObserver = null;
 let nextSeq = 0;
 
+function parseIntEnv(name, fallback, min, max) {
+  const raw = Number.parseInt(String(process.env[name] ?? fallback).trim(), 10);
+  if (!Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, raw));
+}
+
 function getMaxColdConcurrency() {
-  const raw = Number.parseInt(String(process.env.MEDSAM_PREPROCESS_CONCURRENCY ?? '2').trim(), 10);
-  if (!Number.isFinite(raw)) return 2;
-  return Math.max(1, Math.min(4, raw));
+  return parseIntEnv('MEDSAM_PREPROCESS_CONCURRENCY', 2, 1, 4);
 }
 
 function getStarvationLimit() {
-  const raw = Number.parseInt(String(process.env.MEDSAM_QUEUE_STARVATION_LIMIT ?? '4').trim(), 10);
-  if (!Number.isFinite(raw)) return 4;
-  return Math.max(1, Math.min(64, raw));
+  return parseIntEnv('MEDSAM_QUEUE_STARVATION_LIMIT', 4, 1, 64);
 }
 
 function markImageCached(imageKey, epoch = null) {
@@ -118,18 +119,6 @@ function getMedSamQueueStats() {
   };
 }
 
-function setMedSamQueueObserver(observer) {
-  queueObserver = observer || null;
-}
-
-function notifyQueueChange() {
-  try {
-    queueObserver?.onQueueChange?.(getMedSamQueueStats());
-  } catch {
-    // Metrics hooks must never interfere with MedSAM queue execution.
-  }
-}
-
 function getEffectiveSegmentOrder() {
   const starvationLimit = getStarvationLimit();
   const promotedCold = [];
@@ -201,7 +190,6 @@ function resolvePrecomputeJobFromSegment(imageKey) {
   const idx = precomputeWaiting.findIndex((job) => job.imageKey === imageKey);
   if (idx < 0) return;
   const [precomputeJob] = precomputeWaiting.splice(idx, 1);
-  notifyQueueChange();
   for (const waiter of [...precomputeJob.waiters]) {
     if (waiter.settled) continue;
     cleanupWaiter(waiter);
@@ -310,23 +298,18 @@ function launchJob(job, lane) {
   } else {
     runningCold.add(job);
   }
-  notifyQueueChange();
-  const startedAt = Date.now();
-  let outcome = 'success';
 
   (async () => {
     try {
       if (job.kind === 'segment') {
         await runSegmentJob(job);
       } else {
-        outcome = await runPrecomputeJob(job);
+        await runPrecomputeJob(job);
       }
     } catch (error) {
       if (job.kind === 'segment') {
-        outcome = job.signal.aborted ? 'aborted' : 'error';
         job.reject(error);
       } else {
-        outcome = 'error';
         job.closing = true;
         for (const waiter of [...job.waiters]) {
           if (waiter.settled) continue;
@@ -341,17 +324,6 @@ function launchJob(job, lane) {
         runningJoining.delete(job);
       } else {
         runningCold.delete(job);
-      }
-      notifyQueueChange();
-      try {
-        queueObserver?.onFinished?.(
-          outcome,
-          (Date.now() - startedAt) / 1000,
-          job.kind,
-          { lane, queueWaitMs, imageKey: job.imageKey, meta: job.lastMeta || null }
-        );
-      } catch {
-        // Ignore observer errors
       }
       scheduleNext();
     }
@@ -484,11 +456,9 @@ function enqueueMedSam({ userId, imageKey = null, signal, progress = () => {}, e
   signal.throwIfAborted();
   const owner = String(userId);
   if (hasRunningSameOwnerSegment(owner) || segmentWaiting.some((job) => job.owner === owner)) {
-    try { queueObserver?.onRejected?.('duplicate'); } catch {}
     throw Object.assign(new Error('Bạn đã có yêu cầu MedSAM. Hãy chờ hoặc hủy yêu cầu trước.'), { status: 409 });
   }
   if (segmentWaiting.length >= MAX_WAITING) {
-    try { queueObserver?.onRejected?.('full'); } catch {}
     throw Object.assign(new Error('Hàng đợi MedSAM đã đầy. Vui lòng thử lại sau.'), { status: 429 });
   }
   return new Promise((resolve, reject) => {
@@ -511,20 +481,16 @@ function enqueueMedSam({ userId, imageKey = null, signal, progress = () => {}, e
       const index = segmentWaiting.indexOf(job);
       if (index < 0) return;
       segmentWaiting.splice(index, 1);
-      notifyQueueChange();
-      try { queueObserver?.onRejected?.('cancelled'); } catch {}
       reject(signal.reason);
       scheduleNext();
     };
     signal.addEventListener('abort', job.cancel, { once: true });
     segmentWaiting.push(job);
-    notifyQueueChange();
     scheduleNext();
   });
 }
 
 function cancelOwnerQueuedPrecompute(owner, keepImageKey = null) {
-  let changed = false;
   for (let i = precomputeWaiting.length - 1; i >= 0; i -= 1) {
     const job = precomputeWaiting[i];
     if (keepImageKey && job.imageKey === keepImageKey) continue;
@@ -536,14 +502,11 @@ function cancelOwnerQueuedPrecompute(owner, keepImageKey = null) {
         cleanupWaiter(waiter);
         waiter.reject(createSupersededError());
       }
-      changed = true;
     }
     if (job.waiters.length === 0) {
       precomputeWaiting.splice(i, 1);
-      changed = true;
     }
   }
-  if (changed) notifyQueueChange();
 }
 
 function enqueueMedSamPrecompute({ userId, imageKey, signal, verifyAccess = async () => {}, execute }) {
@@ -592,7 +555,6 @@ function enqueueMedSamPrecompute({ userId, imageKey, signal, verifyAccess = asyn
         const qIdx = precomputeWaiting.indexOf(targetJob);
         if (qIdx >= 0 && targetJob.waiters.length === 0) {
           precomputeWaiting.splice(qIdx, 1);
-          notifyQueueChange();
         }
       }
       reject(signal.reason || createAbortError());
@@ -618,7 +580,6 @@ function enqueueMedSamPrecompute({ userId, imageKey, signal, verifyAccess = asyn
       execController: new AbortController()
     };
     precomputeWaiting.push(targetJob);
-    notifyQueueChange();
     scheduleNext();
   });
 }
@@ -627,7 +588,6 @@ module.exports = {
   enqueueMedSam,
   enqueueMedSamPrecompute,
   getMedSamQueueStats,
-  setMedSamQueueObserver,
   markImageCached,
   resetMedSamQueueCache
 };

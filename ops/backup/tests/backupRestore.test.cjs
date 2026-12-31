@@ -31,7 +31,6 @@ const startedContainers = [];
 let networkName = '';
 let tempRoot = '';
 let backupRoot = '';
-let metricsDir = '';
 let encryptionKey = '';
 
 let srcMongoUser, srcMongoPass, srcMinioUser, srcMinioPass;
@@ -114,11 +113,10 @@ function startIsolatedDbPair(prefix, mongoUser, mongoPass, minioUser, minioPass)
   return { mongoName, minioName, mongoUri };
 }
 
-function runBackupContainer(cmdArgs, envMap = {}, { allowFail = false, mountMetrics = true } = {}) {
+function runBackupContainer(cmdArgs, envMap = {}, { allowFail = false } = {}) {
   const args = [
     'run', '--rm', '--network', networkName,
-    '-v', `${backupRoot}:/backups`,
-    ...(mountMetrics ? ['-v', `${metricsDir}:/metrics-textfile`] : [])
+    '-v', `${backupRoot}:/backups`
   ];
   for (const [k, v] of Object.entries(envMap)) {
     args.push('-e', `${k}=${v}`);
@@ -135,9 +133,7 @@ before(() => {
   networkName = `lw-backup-net-${suffix}`;
   tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `lw-backup-test-${suffix}-`));
   backupRoot = path.join(tempRoot, 'backups');
-  metricsDir = path.join(tempRoot, 'metrics');
   fs.mkdirSync(backupRoot, { recursive: true });
-  fs.mkdirSync(metricsDir, { recursive: true });
 
   encryptionKey = secret();
   srcMongoUser = 'srcm_' + suffix;
@@ -208,7 +204,7 @@ after(() => {
 
 let firstSnapshotId = '';
 
-test('1. Encrypted backup creates archive, SHA256SUMS, metadata, metrics and hides secrets from logs', () => {
+test('1. Encrypted backup creates archive, SHA256SUMS, metadata and hides secrets from logs', () => {
   const suffix = networkName.replace('lw-backup-net-', '');
   runBackupContainer(['/scripts/backup.sh'], {
     MONGO_URI: srcMongoUri,
@@ -242,9 +238,6 @@ test('1. Encrypted backup creates archive, SHA256SUMS, metadata, metrics and hid
   assert.ok(!logContent.includes(srcMongoPass), 'backup.log must not contain MongoDB password');
   assert.ok(!logContent.includes(srcMinioPass), 'backup.log must not contain MinIO secret');
   assert.ok(!logContent.includes(encryptionKey), 'backup.log must not contain encryption key');
-
-  const promContent = fs.readFileSync(path.join(metricsDir, 'labelweb_backup.prom'), 'utf8');
-  assert.match(promContent, /labelweb_backup_last_status 1/);
 });
 
 test('2. Tampered archive fails SHA-256 verification during restore --verify-only', () => {

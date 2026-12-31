@@ -1,114 +1,66 @@
-# Optional backup and monitoring: add -f docker-compose.ops.yml with the desired profile.
-x-service: &service
-  restart: unless-stopped
-  logging:
-    driver: json-file
-    options: { max-size: "10m", max-file: "5" }
-
 services:
   mongodb:
-    <<: *service
     image: mongo:latest
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?Set MONGO_INITDB_ROOT_USERNAME in .env}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in .env}
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?}
     volumes:
       - ./mongo_data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "mongodb://mongodb:27017/admin?directConnection=true&serverSelectionTimeoutMS=2000", "--quiet", "--norc", "--eval", "quit(db.adminCommand({ ping: 1 }).ok === 1 ? 0 : 1)"]
-      interval: 5s
-      timeout: 5s
-      start_period: 120s
-      retries: 6
 
   backend:
-    <<: *service
-    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME in .env}/labelweb-backend:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    image: ${DOCKERHUB_USERNAME:?}/labelweb-backend:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
     depends_on:
-      mongodb: { condition: service_healthy }
-      minio: { condition: service_healthy }
-      ai-service: { condition: service_started, required: false }
+      - mongodb
+      - minio
     env_file: ./backend/.env
     environment:
       AI_SERVICE_URL: http://ai-service:5001
-      MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
-      MEDSAM_QUEUE_STARVATION_LIMIT: ${MEDSAM_QUEUE_STARVATION_LIMIT:-4}
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (Number(process.env.PORT) || 5000) + '/api/health').then(r => process.exit((r.ok || r.status === 401 || r.status === 404) ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 10s
-      timeout: 5s
-      start_period: 120s
-      retries: 6
 
   frontend:
-    <<: *service
-    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME in .env}/labelweb-frontend:${FRONTEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    image: ${DOCKERHUB_USERNAME:?}/labelweb-frontend:${FRONTEND_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
     ports:
       - "${LABELWEB_HTTP_PORT:-80}:80"
     depends_on:
-      backend: { condition: service_healthy }
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:80/nginx-health || wget -q --spider http://127.0.0.1:80/"]
-      interval: 10s
-      timeout: 4s
-      start_period: 15s
-      retries: 5
+      - backend
 
   ai-service:
-    <<: *service
     extends: { service: "ai-device-${LABELWEB_DEVICE:-cpu}" }
     profiles: !reset []
     scale: 1
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
     env_file: ./backend/.env
     depends_on:
-      minio: { condition: service_healthy }
+      - minio
     environment:
       MINIO_ENDPOINT: minio
       MINIO_PORT: 9000
       MINIO_BUCKET: aimodels
-      MEDSAM_CHECKPOINT: /models/medsam_vit_b.pth
-      MEDSAM_LEGACY_CHECKPOINT: /legacy-models/medsam_vit_b.pth
-      MEDSAM_AUTO_DOWNLOAD: ${MEDSAM_AUTO_DOWNLOAD:-true}
-      MEDSAM_DOWNLOAD_URL: ${MEDSAM_DOWNLOAD_URL:-https://zenodo.org/records/10689643/files/medsam_vit_b.pth?download=1}
-      MEDSAM_EXPECTED_SHA256: ${MEDSAM_EXPECTED_SHA256:-34b34b78c1d18cb8c6bf84cf9c00e135d6d6c965699f3c0e31ef1bc9dcb5be74}
-      MEDSAM_DOWNLOAD_TIMEOUT_SECONDS: ${MEDSAM_DOWNLOAD_TIMEOUT_SECONDS:-60}
-      MEDSAM_DOWNLOAD_RETRIES: ${MEDSAM_DOWNLOAD_RETRIES:-3}
-      MEDSAM_PRECISION: ${MEDSAM_PRECISION:-mixed}
-      MEDSAM_EMBEDDING_CACHE_DEVICE: ${MEDSAM_EMBEDDING_CACHE_DEVICE:-cpu}
-      MEDSAM_GRAYSCALE_FASTPATH: ${MEDSAM_GRAYSCALE_FASTPATH:-true}
-      MEDSAM_PREPROCESS_CONCURRENCY: ${MEDSAM_PREPROCESS_CONCURRENCY:-2}
-      MEDSAM_GPU_STARVATION_LIMIT: ${MEDSAM_GPU_STARVATION_LIMIT:-4}
     volumes:
       - medsam_models:/models
-      - ./ai-service/models:/legacy-models:ro
-    healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:5001/health', headers={'X-AI-Service-Token': os.getenv('AI_SERVICE_TOKEN', '').strip()}); r = urllib.request.urlopen(req, timeout=4); raise SystemExit(0 if r.status == 200 else 1)"]
-      interval: 15s
-      timeout: 6s
-      start_period: 120s
-      retries: 5
 
   minio:
-    <<: *service
     image: minio/minio
+    restart: unless-stopped
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
     volumes:
       - ./minio_data:/data
     command: server /data --console-address ":9001"
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      start_period: 20s
-      retries: 6
 
-  # These settings are inherited by ai-service. The templates run zero containers.
+  # Inherited by ai-service via LABELWEB_DEVICE (cpu or gpu). Templates run zero containers.
   ai-device-cpu: &ai-device-template
     profiles: [ai-device-templates]
     scale: 0
-    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME in .env}/labelweb-ai-service:${AI_SERVICE_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    image: ${DOCKERHUB_USERNAME:?}/labelweb-ai-service:${AI_SERVICE_IMAGE_TAG:-${IMAGE_TAG:-latest}}
 
   ai-device-gpu:
     <<: *ai-device-template
@@ -116,9 +68,7 @@ services:
       resources:
         reservations:
           devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+            - { driver: nvidia, count: 1, capabilities: [gpu] }
 
 volumes:
   medsam_models:

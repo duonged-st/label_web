@@ -133,11 +133,11 @@ $env:LABELWEB_DEVICE = "gpu"
 docker compose up --build
 ```
 
-On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. By default, MedSAM runs with `MEDSAM_PRECISION=mixed` (GPU: FP16 Image Encoder, FP32 Prompt Encoder & Mask Decoder; CPU automatically falls back to FP32), stores its 32-image LRU embedding cache in CPU RAM (`MEDSAM_EMBEDDING_CACHE_DEVICE=cpu`), enables the bit-exact grayscale SciPy resize fastpath (`MEDSAM_GRAYSCALE_FASTPATH=true`), and uses a decoupled CPU/GPU priority queue (`MEDSAM_PREPROCESS_CONCURRENCY=2`, `MEDSAM_QUEUE_STARVATION_LIMIT=4`, `MEDSAM_GPU_STARVATION_LIMIT=4`, strictly 1 active GPU task). You can override these in the root `.env` or shell environment (precedence: shell env > root `.env` > `backend/.env` — Compose `environment` overrides `env_file`). The internal `/health` endpoint reports the active configuration in `gpu.torch_device`, `medsam.device`, `medsam.precision`, `medsam.requested_precision`, and `medsam.cache_device`.
+On Bash, use `LABELWEB_DEVICE=gpu docker compose up --build`. Set `LABELWEB_DEVICE=cpu` to start in CPU mode again. If the container starts and CUDA fails its startup check, the AI service uses CPU. By default, MedSAM runs with `MEDSAM_PRECISION=mixed` (GPU: FP16 Image Encoder, FP32 Prompt Encoder & Mask Decoder; CPU automatically falls back to FP32), stores its 32-image LRU embedding cache in CPU RAM (`MEDSAM_EMBEDDING_CACHE_DEVICE=cpu`), enables the bit-exact grayscale SciPy resize fastpath (`MEDSAM_GRAYSCALE_FASTPATH=true`), and uses a decoupled CPU/GPU priority queue (`MEDSAM_PREPROCESS_CONCURRENCY=2`, `MEDSAM_QUEUE_STARVATION_LIMIT=4`, `MEDSAM_GPU_STARVATION_LIMIT=4`, strictly 1 active GPU task). Set these overrides in the root `.env` or shell. Shell variables take priority. Compose reserves these keys in `environment`, so keep them out of `backend/.env`. The internal `/health` endpoint reports the active configuration in `gpu.torch_device`, `medsam.device`, `medsam.precision`, `medsam.requested_precision`, and `medsam.cache_device`.
 
 The AI image includes the unmodified [MedSAM ViT-B weights v1.0](https://doi.org/10.5281/zenodo.10689643) by Jun Ma and Bo Wang (2024), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The [NOTICE](ai-service/medsam_vendor/NOTICE), [weight license](ai-service/medsam_vendor/CC-BY-4.0.txt) and [code license](ai-service/medsam_vendor/LICENSE) ship in `/app/medsam_vendor/`.
 
-Building the AI image from source requires Zenodo access on a cache miss. The build verifies SHA-256 before packaging the checkpoint. The prebuilt image works offline with the default weights, even with an empty `medsam_models` volume and `MEDSAM_AUTO_DOWNLOAD=false`. An existing valid volume takes precedence. See [the checkpoint guide](docs/SEGMENTATION.md) for custom weights and download fallback.
+Building the AI image from source requires Zenodo access on a cache miss. The build verifies SHA-256 before packaging the checkpoint into `/opt/medsam/medsam_vit_b.pth`. At runtime, the image works offline with the default weights (an existing valid `/models/medsam_vit_b.pth` volume takes precedence). See [the checkpoint guide](docs/SEGMENTATION.md) for details.
 
 Local development endpoints (`docker-compose.yml`, default ports)
 
@@ -239,10 +239,9 @@ Specialized technical and workflow guides live under `docs/`:
 * [Segmentation & Multi-Rater Review Guide](docs/SEGMENTATION.md) — 2D segmentation tools, raster/16-bit PNG export, multi-rater consensus review, Final Mask approval, and MedSAM setup.
 * [Assignment & Review Workflow](docs/WORKFLOW.md) — roles, job assignment, review/revision cycle, overview metrics, and activity logging.
 * [Classification CSV Export Format](docs/CLASSIFICATION_EXPORT.md) — column schema and aggregation rules for Classification CSV exports.
-* [Operations & Incident Runbook](docs/OPERATIONS.md) — startup order, healthchecks, log rotation, safe rollback, and troubleshooting.
+* [Operations & Incident Runbook](docs/OPERATIONS.md) — startup, status checks, log rotation, safe rollback, and troubleshooting.
 * [Backup & Restore Guide](docs/BACKUP_RESTORE.md) — automated MongoDB + MinIO backup schedule, encryption, retention policy, dry-run, and manual restore.
 * [Security & Medical Image De-identification](docs/SECURITY_AND_PRIVACY.md) — rate limiting, security headers, upload validation, log hygiene, and medical image anonymization checklist.
-* [Monitoring & Alerting Guide](docs/MONITORING.md) — optional Prometheus, Grafana, Alertmanager, cAdvisor, Node Exporter, and NVIDIA DCGM profiles.
 
 ## Project Structure
 
@@ -255,14 +254,12 @@ label_web/
 ├── docs/                   # Specialized feature and workflow documentation
 │   ├── BACKUP_RESTORE.md
 │   ├── CLASSIFICATION_EXPORT.md
-│   ├── MONITORING.md
 │   ├── OPERATIONS.md
 │   ├── SECURITY_AND_PRIVACY.md
 │   ├── SEGMENTATION.md
 │   └── WORKFLOW.md
-├── ops/                    # Optional operations stack (backup scripts & monitoring configs)
+├── ops/                    # Optional backup stack and helper scripts
 │   ├── backup/
-│   ├── monitoring/
 │   └── scripts/
 ├── frontend/               # React UI, built and served by Nginx
 │   └── src/
@@ -299,7 +296,7 @@ label_web/
 │   ├── medsam_vendor/
 │   └── service/            # Runtime, model loaders, inference, cache, API
 ├── docker-compose.yml      # Local multi-service environment
-├── docker-compose.ops.yml  # Optional backup & monitoring profiles
+├── docker-compose.ops.yml  # Optional backup profile
 └── docker-compose.prod.yml # Production/prebuilt Docker Hub stack
 ```
 
@@ -361,9 +358,7 @@ When creating a version release (e.g. `v1.0.0`) on a commit whose services were 
 
 ### 4. Running Prebuilt Images (`docker-compose.prod.yml`)
 
-`docker-compose.prod.yml` runs the five core services using prebuilt images. Production publishes only the frontend. Nginx forwards `/api/` to `backend:5000`. Check `http://localhost/api/health` on the default port. Direct host access to ports 5000, 27019, 9000 and 9001 remains available in development only. Check external clients before switching. Keep the same Compose project name and data paths (`./mongo_data`, `./minio_data`, `medsam_models` and read-only `./ai-service/models`).
-
-Backup and monitoring now require an explicit `-f docker-compose.ops.yml` in addition to the production file and the desired profile. Update existing scripts and schedules using the [operations guide](docs/OPERATIONS.md).
+`docker-compose.prod.yml` runs the five core services using prebuilt Docker Hub images and publishes only the frontend port (Nginx forwards `/api/` to `backend:5000`). Use `docker-compose.ops.yml` with `--profile backup` to enable scheduled backups. See [Operations Guide](docs/OPERATIONS.md) for details and rollback commands.
 
 1. Ensure `.env` and `backend/.env` exist and preserve your existing database/MinIO credentials.
 2. Add Docker Hub settings to `.env` (see `.env.example`):
@@ -371,46 +366,28 @@ Backup and monitoring now require an explicit `-f docker-compose.ops.yml` in add
 ```dotenv
 DOCKERHUB_USERNAME=your-dockerhub-username
 IMAGE_TAG=latest
-# Optional host port (default 80). Set CORS_ORIGINS in backend/.env to the browser origin.
+# Optional host port (default 80). Match CORS_ORIGINS in backend/.env to the browser origin.
 # LABELWEB_HTTP_PORT=8855
 # Optional for NVIDIA GPU hosts:
 # LABELWEB_DEVICE=gpu
 ```
 
-3. Pull and start the production stack:
+3. Pull and start the stack:
 
 ```bash
-docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml pull frontend backend ai-service
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-To pin an immutable release tag instead of `latest`, set `IMAGE_TAG=v1.0.0` in `.env` (or pass it in your shell before running `pull` and `up -d`).
-
 ### 5. Manual Rollback
 
-- **Full-stack rollback** (e.g. back to `v1.0.0` or a commit SHA):
+Use [`ops/scripts/rollback.sh`](ops/scripts/rollback.sh) or override `IMAGE_TAG` / per-service tags (`FRONTEND_IMAGE_TAG`, `BACKEND_IMAGE_TAG`, `AI_SERVICE_IMAGE_TAG`):
 
 ```bash
-IMAGE_TAG=v1.0.0 docker compose -f docker-compose.prod.yml pull
-IMAGE_TAG=v1.0.0 docker compose -f docker-compose.prod.yml up -d
-```
+IMAGE_TAG=v1.2.2 docker compose -f docker-compose.prod.yml pull frontend backend ai-service
+IMAGE_TAG=v1.2.2 docker compose -f docker-compose.prod.yml up -d --no-deps frontend backend ai-service
 
-  *(Or update `IMAGE_TAG=v1.0.0` in `.env` and run `docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d`.)*
-
-- **Single-service rollback** (e.g. revert only `frontend` to `sha-0126a6f` while keeping `IMAGE_TAG=v1.0.0` for `backend` and `ai-service`):
-
-```bash
-FRONTEND_IMAGE_TAG=sha-0126a6f docker compose -f docker-compose.prod.yml pull frontend
-FRONTEND_IMAGE_TAG=sha-0126a6f docker compose -f docker-compose.prod.yml up -d frontend
-```
-
-  Supported per-service overrides: `FRONTEND_IMAGE_TAG`, `BACKEND_IMAGE_TAG`, and `AI_SERVICE_IMAGE_TAG`.
-
-- **Verify after rollback:**
-
-```bash
-docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml logs --tail=50
+FRONTEND_IMAGE_TAG=sha-0126a6f docker compose -f docker-compose.prod.yml up -d --no-deps frontend
 ```
 
 ## Security Notes

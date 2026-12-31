@@ -96,11 +96,8 @@ Khi build chưa có cache, Docker tải tệp từ Zenodo và kiểm tra SHA-256
 Khi chạy, tất cả nguồn đều phải khớp SHA-256 mong đợi. Thứ tự ưu tiên như sau.
 
 1. Dùng tệp hợp lệ đã lưu trong volume tại `/models/medsam_vit_b.pth`.
-2. Với SHA-256 mặc định, đọc trực tiếp bản trong image tại `/opt/medsam/medsam_vit_b.pth`. Bước này hoạt động ngoại tuyến, không ghi vào volume.
-3. Nếu cần, dùng file cũ tại `/legacy-models/medsam_vit_b.pth` và sao chép sang volume khi có quyền ghi.
-4. Nếu chưa có bản hợp lệ và `MEDSAM_AUTO_DOWNLOAD=true` (mặc định), tải về volume theo `MEDSAM_DOWNLOAD_URL`, `MEDSAM_DOWNLOAD_TIMEOUT_SECONDS` và `MEDSAM_DOWNLOAD_RETRIES`. Đặt `MEDSAM_AUTO_DOWNLOAD=false` để cấm tải khi chạy. Với trọng số khác, đặt `MEDSAM_EXPECTED_SHA256` tương ứng trong `.env`.
-
-Nếu không có trọng số hợp lệ, chỉ MedSAM chuyển sang `disabled`. Classification vẫn dùng các model riêng.
+2. Với SHA-256 mặc định, đọc trực tiếp bản đóng gói trong image tại `/opt/medsam/medsam_vit_b.pth` (hoạt động ngoại tuyến, không ghi vào volume).
+3. Nếu không tìm thấy trọng số hợp lệ (hoặc đặt `MEDSAM_EXPECTED_SHA256` tùy chỉnh mà chưa có file trong `/models`), chỉ MedSAM chuyển sang `disabled`. Classification vẫn dùng các model riêng.
 
 Khi ai-service khởi động, MedSAM ưu tiên CUDA nếu container truy cập được GPU và tự dùng CPU khi CUDA không khả dụng. Model được nạp với khóa `builtin:medsam` và `pinned=true`. Mỗi thời điểm xử lý một yêu cầu SAM. Box đóng vai trò prompt, mask đề xuất có thể mở rộng qua Box theo kết quả model. Ảnh tối đa 32 Mi pixel, cùng giới hạn 60.000 dải pixel mask cho mỗi annotation.
 
@@ -116,9 +113,8 @@ Cấu hình mặc định của MedSAM sử dụng **Mixed Precision + CPU RAM C
 - Có thể chuyển lại cấu hình khác bất kỳ lúc nào qua biến môi trường: `MEDSAM_PRECISION=fp32` (FP32 toàn bộ), `MEDSAM_PRECISION=fp16` (Full FP16), hoặc `MEDSAM_EMBEDDING_CACHE_DEVICE=gpu` (giữ cache trên VRAM khi chạy GPU).
 - **Thứ tự ưu tiên biến môi trường (cao → thấp):**
   1. Biến môi trường của shell khi chạy `docker compose` (ví dụ `MEDSAM_PRECISION=fp32 docker compose -f docker-compose.prod.yml up -d`).
-  2. File `.env` ở thư mục gốc repo (được Compose thay thế vào `services.ai-service.environment` và `services.backend.environment`).
-  3. File `backend/.env` (`env_file`). Vì mục `environment` trong `docker-compose.yml` và `docker-compose.prod.yml` ghi đè `env_file`, hãy đặt các biến `MEDSAM_*` trong **`.env` gốc hoặc biến môi trường shell**, không đặt trong `backend/.env`.
-  4. Giá trị mặc định khi không khai báo hoặc để rỗng — do đó file `.env` cũ trên server lab chưa có các biến này vẫn tương thích bình thường và tự động nhận cấu hình mặc định mới.
+  2. File `backend/.env` (được nạp qua `env_file` cho cả `backend` và `ai-service`).
+  3. Giá trị mặc định trong code Python/Node khi không khai báo hoặc để rỗng.
 - Endpoint nội bộ `/health` (và `dependencies.aiService` của `/api/health`) cùng log khởi động báo rõ trạng thái và cấu hình thực tế qua `medsam.device`, `medsam.precision`, `medsam.requested_precision`, và `medsam.cache_device`.
 
 Build bằng docker compose build ai-service backend frontend, sau đó docker compose up -d --no-build. Bản triển khai này thay SLIC bằng MedSAM và sử dụng 5 container.

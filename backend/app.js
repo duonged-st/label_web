@@ -6,7 +6,6 @@ const mongoose = require('mongoose');
 const { checkMinioHealth } = require('./config/minio');
 const { callAiService } = require('./services/aiModel/aiServiceClient');
 const { getMedSamQueueStats } = require('./services/segmentation/medsamQueue');
-const { metricsMiddleware, metricsHandler, setDependencyStatus } = require('./utils/metrics');
 const { verifyToken } = require('./middleware/authmiddleware');
 
 const DEFAULT_LOCAL_ORIGINS = [
@@ -80,11 +79,6 @@ function createApp(options = {}) {
     }
   }));
 
-  app.use(metricsMiddleware);
-
-  // Prometheus metrics endpoint (internal Docker network only; not under /api so Nginx does not expose it)
-  app.get('/metrics', metricsHandler);
-
   app.use(cors({
     origin(origin, callback) {
       if (!origin || allowedOrigins.has(origin)) {
@@ -101,12 +95,6 @@ function createApp(options = {}) {
       Promise.resolve(checkMinio()).catch(() => false),
       getCachedAiStatus().catch(() => 'down')
     ]);
-
-    setDependencyStatus({
-      mongodb: mongodbUp,
-      minio: minioUp,
-      aiService: aiServiceStatus === 'up'
-    });
 
     const coreReady = mongodbUp && minioUp;
     const statusText = !coreReady ? 'unhealthy' : aiServiceStatus === 'down' ? 'degraded' : 'ok';
