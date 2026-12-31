@@ -304,7 +304,7 @@ def register_routes(app: Flask) -> None:
                 "torch_available": TORCH_AVAILABLE,
                 "active_slots": active_slots,
                 "max_slots": MAX_SLOTS,
-                "minio_connected": get_minio_client(reconnect=False) is not None,
+                "minio_connected": get_minio_client() is not None,
                 "models": models_info,
                 "medsam": medsam_snapshot,
             }), 200

@@ -25,8 +25,8 @@ Tài liệu này tổng hợp các lớp bảo vệ đã được triển khai c
 - Export CSV: kiểm tra hợp lệ `ObjectId` cho `projectId` / `userId` và làm sạch tên file trả về.
 
 ### 1.4 An toàn Log (Log Hygiene)
-- Không ghi mật khẩu, JWT token, `MONGO_URI`, `AI_SERVICE_TOKEN`, `MINIO_SECRET_KEY` hay nội dung nhị phân/base64 ảnh y tế vào log ứng dụng hoặc `backend/logs/auth.log`.
-- Tên người dùng và IP trong `auth.log` được làm sạch ký tự xuống dòng/điều khiển qua `backend/utils/safeLog.js` để ngăn log injection.
+- Không ghi mật khẩu, JWT token, `MONGO_URI`, `AI_SERVICE_TOKEN`, `MINIO_SECRET_KEY` hay nội dung nhị phân/base64 ảnh y tế vào log ứng dụng (stdout) hoặc `ActivityLog`.
+- Tên người dùng và IP trong log `[AUTH][...]` được làm sạch ký tự xuống dòng/điều khiển qua `backend/utils/safeLog.js` để ngăn log injection; Docker xoay vòng log stdout (`10m` × `5`).
 
 ---
 

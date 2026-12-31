@@ -1,7 +1,8 @@
 import { useState, useEffect, useId, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { downloadCsv } from '../utils/api';
+import { downloadCsv, requestJson } from '../utils/api';
 import Navigation from '../components/Navigation';
+import ProjectTaskBadges from '../components/ProjectTaskBadges';
 import { ChevronDown, Download, Loader2 } from 'lucide-react';
 import { toast } from '../utils/toast';
 
@@ -46,23 +47,15 @@ function ClassificationStatistics() {
     const controller = new AbortController();
     const fetchStatistics = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch('/api/statistics/dashboard', {
-          signal: controller.signal,
-          headers: { 'Authorization': `Bearer ${token}` }
+        const result = await requestJson('/statistics/dashboard', { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setData({
+          totalLabeledImages: result.totalLabeledImages || 0,
+          userStatistics: result.userStatistics || [],
+          projectStatistics: result.projectStatistics || result.projectStats || []
         });
-        
-        if (response.ok) {
-          const result = await response.json();
-          if (controller.signal.aborted) return;
-          setData({
-            totalLabeledImages: result.totalLabeledImages || 0,
-            userStatistics: result.userStatistics || [],
-            projectStatistics: result.projectStatistics || result.projectStats || []
-          });
-        }
       } catch (error) {
-        if (!controller.signal.aborted) console.error('Lỗi tải thống kê:', error);
+        if (!controller.signal.aborted && !error.status) console.error('Lỗi tải thống kê:', error);
       } finally {
         if (!controller.signal.aborted) setIsLoading(false);
       }
@@ -155,8 +148,9 @@ function ClassificationStatistics() {
               projectStats.map((project) => (
                 <div key={project._id} className="bg-white border border-gray-200 rounded p-5 shadow-sm">
                   
-                  <div className="flex justify-between items-start mb-4">
+                  <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
                     <h3 className="font-bold text-lg text-blue-700">{project.name}</h3>
+                    <ProjectTaskBadges project={project} />
                   </div>
 
                   <div className="grid grid-cols-3 gap-4 mb-3">
@@ -301,16 +295,13 @@ function SegmentationStatistics() {
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/statistics/segmentation', {
-      signal: controller.signal,
-      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
-    }).then(async (response) => {
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message || 'Không thể tải thống kê Segmentation.');
-      if (!controller.signal.aborted) setProjects(data.projectStatistics);
-    }).catch((failure) => {
-      if (!controller.signal.aborted) setError(failure.message);
-    });
+    requestJson('/statistics/segmentation', { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setProjects(data.projectStatistics);
+      })
+      .catch((failure) => {
+        if (!controller.signal.aborted) setError(failure.serverMessage || failure.message || 'Không thể tải thống kê Segmentation.');
+      });
     return () => controller.abort();
   }, [attempt]);
 
@@ -326,7 +317,10 @@ function SegmentationStatistics() {
   return <div className="space-y-4">
     <h2 className="text-xl font-bold text-gray-800">Tiến độ Segmentation theo bộ dữ liệu</h2>
     {projects.map((project) => <article key={project._id} aria-label={project.name} className="rounded border border-gray-200 bg-white p-5 shadow-sm">
-      <h3 className="mb-4 text-lg font-bold text-blue-700">{project.name}</h3>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-lg font-bold text-blue-700">{project.name}</h3>
+        <ProjectTaskBadges project={project} />
+      </div>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
         <div className="rounded bg-gray-100 p-3 text-gray-800">
           <dt className="text-xs">Tổng ảnh</dt>

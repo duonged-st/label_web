@@ -1,9 +1,8 @@
 const { z } = require('zod');
 const { ANNOTATION_STATES, hasMaskRegions } = require('./segmentationState');
+const { throwHttpError } = require('./httpError');
 
-const fail = (message, status = 400) => {
-  throw Object.assign(new Error(message), { status });
-};
+const fail = (message, status = 400) => throwHttpError(status, message);
 
 const palette = ['#2563eb', '#16a34a', '#dc2626', '#9333ea', '#d97706', '#0891b2', '#db2777', '#4f46e5'];
 

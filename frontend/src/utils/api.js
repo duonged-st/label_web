@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { toast } from './toast';
-import { reportIssue } from './activity';
+import { toast } from './toast.js';
+import { reportIssue } from './activity.js';
 
 export async function requestJson(path, options = {}) {
   const response = await fetch(`/api${path}`, {
@@ -19,7 +19,8 @@ export async function requestJson(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw Object.assign(new Error(data.message || `Yêu cầu thất bại (${response.status}).`), {
-      status: response.status
+      status: response.status,
+      serverMessage: data.message || ''
     });
   }
   return data;

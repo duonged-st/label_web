@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const { minioClient, BUCKET_NAME } = require('../../config/minio');
+const { minioClient, BUCKET_NAME, isMinioNotFoundError } = require('../../config/minio');
 const Segmentation = require('../../models/Segmentation');
 const { normalizeRole } = require('../../middleware/authmiddleware');
 const {
@@ -447,7 +447,7 @@ async function loadImageAsset(image, variant) {
       stream
     };
   } catch (minioError) {
-    if (minioError && (minioError.code === 'NotFound' || minioError.code === 'NoSuchKey' || minioError.statusCode === 404)) {
+    if (isMinioNotFoundError(minioError)) {
       throw createHttpError(404, 'Tệp ảnh không tồn tại trên bộ lưu trữ.');
     }
     throw minioError;

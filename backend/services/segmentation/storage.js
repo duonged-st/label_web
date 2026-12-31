@@ -1,8 +1,11 @@
 const { randomUUID } = require('node:crypto');
-const { minioClient, FINAL_MASK_BUCKET, ensureFinalMaskBucket } = require('../../config/minio');
-
-const isMissingStorageError = (err) =>
-  Boolean(err && (err.code === 'NotFound' || err.code === 'NoSuchKey' || err.statusCode === 404));
+const {
+  minioClient,
+  FINAL_MASK_BUCKET,
+  ensureFinalMaskBucket,
+  isMinioNotFoundError: isMissingStorageError,
+  removeMinioObjectSafe
+} = require('../../config/minio');
 
 async function putBufferToFinalMaskBucket(key, buffer, contentType) {
   const bucket = await ensureFinalMaskBucket();
@@ -19,16 +22,10 @@ async function getBufferFromFinalMaskBucket(bucket, key) {
   return Buffer.concat(chunks);
 }
 
-async function removeFinalMaskObjectSafe(bucket, key) {
-  if (!key) return;
-  try {
-    await minioClient.removeObject(bucket || FINAL_MASK_BUCKET, key);
-  } catch (err) {
-    if (!isMissingStorageError(err)) {
-      console.warn(`Không thể dọn object MinIO ${key}:`, err.message);
-    }
-  }
-}
+const removeFinalMaskObjectSafe = (bucket, key) =>
+  removeMinioObjectSafe(bucket || FINAL_MASK_BUCKET, key, {
+    onError: (err) => console.warn(`Không thể dọn object MinIO ${key}:`, err.message)
+  });
 
 async function cleanupUploadedKeys(bucket, keys) {
   await Promise.allSettled((keys || []).filter(Boolean).map((k) => removeFinalMaskObjectSafe(bucket, k)));

@@ -83,8 +83,6 @@ const isCompletedAnnotation = (doc) => {
 
 const filterCompletedAnnotations = (docs) => (Array.isArray(docs) ? docs.filter(isCompletedAnnotation) : []);
 
-const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 module.exports = {
   withoutEmptyMasks,
   ANNOTATION_STATES,
@@ -95,6 +93,5 @@ module.exports = {
   regionMayProduceZeroPixels,
   resolveAnnotationState,
   isCompletedAnnotation,
-  filterCompletedAnnotations,
-  escapeRegex
+  filterCompletedAnnotations
 };

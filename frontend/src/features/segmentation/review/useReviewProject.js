@@ -6,6 +6,7 @@ import { requestJson as api, useSelectableList } from '../../../utils/api';
 import { getDraftUserId } from '../utils/segmentationDraft';
 import { findNextPendingImage, shouldAutoSelectReviewImage } from '../utils/segmentationGuards';
 import { parseReviewImage, ReviewProjectSchema } from '../utils/segmentationSchemas';
+import { hasTaskType } from '../../../utils/projectTaskTypes';
 import { ALL_CLASSES_ID } from '../utils/consensus';
 import {
   countReviewStatuses,
@@ -43,8 +44,16 @@ export function useReviewProject() {
   const search = useReviewStore((s) => s.search);
 
   const [params] = useSearchParams();
+  const requestedProjectId = params.get('project') || '';
   const requested = useRef(params.get('image'));
-  const [projects, selectedProjectId, setSelectedProjectId] = useSelectableList('/projects', setError, params.get('project') || '');
+  const [allProjects, rawSelectedProjectId, setSelectedProjectId] = useSelectableList('/projects', setError, requestedProjectId);
+  const reviewProjects = useMemo(
+    () => allProjects.filter((project) => hasTaskType(project, 'segmentation') || project._id === requestedProjectId),
+    [allProjects, requestedProjectId]
+  );
+  const selectedProjectId = reviewProjects.some((project) => project._id === rawSelectedProjectId)
+    ? rawSelectedProjectId
+    : (reviewProjects[0]?._id || '');
   const [visibleImageIds, setVisibleImageIds] = useState([]);
   const [activeClassByProject, setActiveClassByProject] = useState({ projectId: '', classId: undefined });
 
@@ -182,7 +191,7 @@ export function useReviewProject() {
 
   return {
     jobTitle: scope?.title,
-    projects,
+    projects: reviewProjects,
     selectedProjectId,
     setSelectedProjectId,
     minSegmentationRaters,

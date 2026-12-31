@@ -3,6 +3,10 @@ const projectSchema = new mongoose.Schema({
   name: { type: String, required: true, unique: true }, 
   description: { type: String },
   labels: [{ type: String }], 
+  taskTypes: {
+    type: [{ type: String, enum: ['classification', 'segmentation'] }],
+    default: undefined
+  },
   segmentationClasses: [{ _id: false, id: Number, name: String, color: String, active: Boolean }],
   aiModelId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiModel', default: null },
   splitPercent: { type: Number, default: 100, min: 10, max: 100 },

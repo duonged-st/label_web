@@ -5,6 +5,7 @@ const { normalizeRole } = require('../../middleware/authmiddleware');
 const { getAccessibleProjectIds, getEffectiveProjectAccess } = require('../../utils/projectAccess');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { getImageObjectName } = require('../../utils/imageFile');
+const { createHttpError } = require('../../utils/httpError');
 const { callAiService } = require('./aiServiceClient');
 const {
   ACCEPTED_MODEL_EXTENSIONS,
@@ -17,12 +18,6 @@ const {
   uploadModelToStorage,
   parseUploadedLabelFile
 } = require('./modelStorage');
-
-const createHttpError = (status, message, extra = null) => {
-  const err = Object.assign(new Error(message), { status });
-  if (extra) Object.assign(err, extra);
-  return err;
-};
 
 async function uploadAiModel({ name, dbVersion, description, file, labelFile }) {
   if (!name || !dbVersion) {

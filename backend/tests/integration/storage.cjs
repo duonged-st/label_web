@@ -487,3 +487,25 @@ test('GET /projects stays read-only for legacy partId: null images; PUT /users/:
   // Still zero DB writes on legacy images from GET /projects or PUT /users/:id.
   assert.equal(await Image.countDocuments({ projectId: splitProjId, partId: null }), 4);
 });
+
+test('Deleting a project removes its AnnotationJob records when all images delete cleanly', async () => {
+  const AnnotationJob = require('../../models/AnnotationJob');
+  const { projectId, imageId, owner } = await fixture(1);
+  const reviewer = await actor('reviewer', projectId);
+
+  const created = await api(admin, 'POST', '/jobs', {
+    title: 'Cleanup test job',
+    projectId,
+    imageIds: [imageId],
+    mode: 'classification',
+    assigneeId: owner.id,
+    reviewerId: reviewer.id
+  });
+  assert.ok(created._id);
+  assert.equal(await AnnotationJob.countDocuments({ projectId }), 1);
+
+  await api(admin, 'DELETE', '/projects/' + projectId);
+  assert.equal(await Project.exists({ _id: projectId }), null);
+  assert.equal(await Image.countDocuments({ projectId }), 0);
+  assert.equal(await AnnotationJob.countDocuments({ projectId }), 0);
+});

@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
 const { verifyAdmin } = require('../middleware/authmiddleware');
-const { minioClient, BUCKET_NAME, ensureOriginalBucket } = require('../config/minio');
+const { minioClient, BUCKET_NAME, ensureOriginalBucket, isMinioNotFoundError } = require('../config/minio');
 const { assignNewImagePartIds } = require('../utils/projectAccess');
 const { ensureProjectImageParts } = require('../utils/imageParts');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
@@ -94,7 +94,7 @@ const removeObjectWithRetry = async (objectName, maxRetries = 3) => {
       await minioClient.removeObject(BUCKET_NAME, objectName);
       return;
     } catch (error) {
-      if (error && (error.code === 'NotFound' || error.code === 'NoSuchKey' || error.statusCode === 404)) return;
+      if (isMinioNotFoundError(error)) return;
       lastError = error;
       if (attempt < maxRetries) await new Promise(resolve => setTimeout(resolve, attempt * 200));
     }

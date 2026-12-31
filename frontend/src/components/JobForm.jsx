@@ -1,9 +1,14 @@
 import { useEffect, useState, useRef } from 'react';
 import { X } from 'lucide-react';
 import { requestJson } from '../utils/api';
+import { PROJECT_TASK_TYPES, TASK_TYPE_META } from '../utils/projectTaskTypes';
 import { toast } from '../utils/toast';
 
-export default function JobForm({ projectId, projectName, imageIds, onClose, onCreated }) {
+export default function JobForm({ projectId, projectName, imageIds, taskTypes, onClose, onCreated }) {
+  const allowedModes = PROJECT_TASK_TYPES.filter((type) => (
+    Array.isArray(taskTypes) && taskTypes.length > 0 ? taskTypes.includes(type) : true
+  ));
+  const modeOptions = allowedModes.length > 0 ? allowedModes : PROJECT_TASK_TYPES;
   const dialog = useRef(null);
   const [people, setPeople] = useState([]);
   const [assignee, setAssignee] = useState('');
@@ -47,8 +52,10 @@ export default function JobForm({ projectId, projectName, imageIds, onClose, onC
         </div>
         <p className="text-gray-600">{imageIds ? `${imageIds.length} ảnh đã chọn. Cả hai người cần có quyền trên các ảnh này.` : 'Giao tất cả ảnh hiện có mà cả hai người được phép truy cập. Ảnh tải lên sau sẽ không tự thêm vào công việc.'}</p>
         <label className="block font-medium">Tên công việc<input name="title" required maxLength={140} className={input} /></label>
-        <label className="block font-medium">Loại gán nhãn<select name="mode" className={input}>
-          <option value="classification">Classification</option><option value="segmentation">Segmentation</option>
+        <label className="block font-medium">Loại gán nhãn<select name="mode" defaultValue={modeOptions[0]} className={input}>
+          {modeOptions.map((mode) => (
+            <option key={mode} value={mode}>{TASK_TYPE_META[mode].label}</option>
+          ))}
         </select></label>
         <label className="block font-medium">Người gán nhãn<select className={input} required name="assigneeId" value={assignee} onChange={e => setAssignee(e.target.value)}>
           <option value="">Chọn người gán nhãn</option>

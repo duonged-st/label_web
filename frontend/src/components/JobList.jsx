@@ -6,6 +6,7 @@ import { requestJson } from '../utils/api';
 import { toast } from '../utils/toast';
 
 import { needsReview, needsRevision, stageOf, stages } from '../utils/jobStatus';
+import { hasTaskType } from '../utils/projectTaskTypes';
 
 const queues = [
   ['active', 'Đang xử lý', job => !['approved', 'cancelled'].includes(stageOf(job))],
@@ -31,7 +32,7 @@ function imageLink(job, row) {
   return route + '?' + new URLSearchParams({ project: job.projectId, mode: job.mode, image: row.imageId });
 }
 
-function JobRow({ job, project, admin, reload, personal }) {
+function JobRow({ job, project, projectDoc, admin, reload, personal }) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState(0);
   const pageSize = 25;
@@ -77,7 +78,14 @@ function JobRow({ job, project, admin, reload, personal }) {
           {done ? <CheckCircle2 className="text-emerald-600 shrink-0" size={19}/> : <Clock3 className="text-blue-600 shrink-0" size={19}/>}
           <span className="flex-1 min-w-0">
             <span className="block font-semibold text-gray-900 truncate group-hover:text-blue-700" title={job.title}>{job.title}</span>
-            <span className="block text-xs text-gray-500 truncate mt-1">{project} · {job.mode === 'segmentation' ? 'Segmentation' : 'Classification'}</span>
+            <span className="block text-xs text-gray-500 truncate mt-1">
+              {project} · {job.mode === 'segmentation' ? 'Segmentation' : 'Classification'}
+              {projectDoc && !hasTaskType(projectDoc, job.mode) && (
+                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                  thẻ dự án đang tắt
+                </span>
+              )}
+            </span>
             <span className="block text-xs text-gray-500 truncate mt-1">{job.assignee || 'Tài khoản đã xóa'} → {job.reviewer || 'Tài khoản đã xóa'}</span>
           </span>
           <ChevronDown size={16} className={open ? 'rotate-180' : ''}/>
@@ -145,6 +153,7 @@ export default function JobList({ jobs, projects, admin, reload, personal }) {
   const [scope, setScope] = useState('all');
   const [search, setSearch] = useState('');
   const names = new Map(projects.map(p => [p._id, p.name]));
+  const projectsById = new Map(projects.map(p => [p._id, p]));
   const term = search.trim().toLowerCase();
   const matches = jobs.filter(job =>
     (scope === 'all' || (scope === 'mine' ? job.isOwner : job.canReview)) &&
@@ -176,7 +185,7 @@ export default function JobList({ jobs, projects, admin, reload, personal }) {
           {Object.entries(stages).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
       </div>
-      {filtered.map(job => <JobRow personal={personal} key={job._id} job={job} project={names.get(job.projectId) || 'Dự án đã xóa'} admin={admin} reload={reload}/>)}
+      {filtered.map(job => <JobRow personal={personal} key={job._id} job={job} project={names.get(job.projectId) || 'Dự án đã xóa'} projectDoc={projectsById.get(job.projectId) || null} admin={admin} reload={reload}/>)}
       {!filtered.length && <p className="rounded-lg bg-white border p-6 text-sm text-center text-gray-500">Không có công việc phù hợp với bộ lọc.</p>}
     </section>
   );

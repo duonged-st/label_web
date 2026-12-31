@@ -11,6 +11,9 @@ const User = require('../models/User');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
 const Evaluation = require('../models/Evaluation');
+const Segmentation = require('../models/Segmentation');
+const FinalMask = require('../models/FinalMask');
+const AnnotationJob = require('../models/AnnotationJob');
 const { verifyToken } = require('../middleware/authmiddleware');
 const {
   classificationCsv,
@@ -202,6 +205,9 @@ function mockDatabase(t) {
     return USERS;
   }));
   t.mock.method(Project, 'find', () => makeQuery(() => PROJECTS));
+  t.mock.method(Segmentation, 'distinct', async () => []);
+  t.mock.method(FinalMask, 'distinct', async () => []);
+  t.mock.method(AnnotationJob, 'distinct', async () => []);
   t.mock.method(Project, 'findById', (id) => makeQuery(() => projectMap.get(String(id).toLowerCase()) || null));
   t.mock.method(Image, 'find', (filter = {}) => makeQuery(() => IMAGES.filter((img) => {
     if (filter.projectId?.$in && !filter.projectId.$in.map((v) => String(v).toLowerCase()).includes(String(img.projectId).toLowerCase())) return false;

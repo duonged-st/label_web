@@ -75,11 +75,27 @@ async function checkMinioHealth(timeoutMs = 3000) {
   }
 }
 
+const isMinioNotFoundError = (error) =>
+  Boolean(error && (error.code === 'NotFound' || error.code === 'NoSuchKey' || error.statusCode === 404));
+
+async function removeMinioObjectSafe(bucketName, objectName, { throwOnError = false, onError = null } = {}) {
+  if (!objectName) return;
+  try {
+    await minioClient.removeObject(bucketName, objectName);
+  } catch (error) {
+    if (isMinioNotFoundError(error)) return;
+    if (throwOnError) throw error;
+    if (typeof onError === 'function') onError(error);
+  }
+}
+
 module.exports = {
   minioClient,
   BUCKET_NAME,
   FINAL_MASK_BUCKET,
   ensureOriginalBucket,
   ensureFinalMaskBucket,
-  checkMinioHealth
+  checkMinioHealth,
+  isMinioNotFoundError,
+  removeMinioObjectSafe
 };

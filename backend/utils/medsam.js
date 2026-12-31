@@ -1,8 +1,7 @@
 const { getImageObjectName } = require('./imageFile');
 const { validateAnnotation } = require('./segmentationValidation');
 const { setTimeout: delay } = require('node:timers/promises');
-
-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const { throwHttpError: fail } = require('./httpError');
 
 function validateSamInput(input) {
   const { box, width, height } = input || {};

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { watchDraftImages } from '../../segmentation/utils/segmentationDraft';
 import { requestJson, useSelectableList } from '../../../utils/api';
+import { getProjectTaskTypes } from '../../../utils/projectTaskTypes';
 import { toast } from '../../../utils/toast';
 import {
   buildImagesQueryString,
@@ -46,6 +47,11 @@ export function useImageManagement() {
       stop.then((dispose) => dispose?.());
     };
   }, [images]);
+
+  const projectsById = useMemo(
+    () => new Map(projects.map((project) => [String(project._id), project])),
+    [projects]
+  );
 
   const labelOptions = useMemo(
     () => collectLabelOptions(projects, filterCategory, filterAnnotationType),
@@ -150,6 +156,16 @@ export function useImageManagement() {
   const handleCategoryChange = (value) => {
     setFilterCategory(value);
     setFilterLabel('all');
+    if (value !== 'all') {
+      const targetProject = projectsById.get(String(value));
+      if (targetProject) {
+        const types = getProjectTaskTypes(targetProject);
+        if (filterAnnotationType !== 'all' && !types.includes(filterAnnotationType)) {
+          setFilterAnnotationType('all');
+          setFilterStatus('all');
+        }
+      }
+    }
     setPage(1);
   };
 
@@ -171,7 +187,13 @@ export function useImageManagement() {
       toast.warning('Chọn ảnh cùng dự án và không nằm trong hàng chờ xóa.');
       return;
     }
-    setAssignment({ projectId: project._id, projectName: project.name, imageIds: selectedImages });
+    const fullProject = projectsById.get(String(project._id)) || project;
+    setAssignment({
+      projectId: project._id,
+      projectName: project.name,
+      taskTypes: getProjectTaskTypes(fullProject),
+      imageIds: selectedImages
+    });
   };
 
   const handleCloseAssignment = () => {
@@ -239,6 +261,7 @@ export function useImageManagement() {
   return {
     images,
     projects,
+    projectsById,
     isLoading,
     currentRole,
     isAdmin,

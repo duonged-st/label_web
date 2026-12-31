@@ -29,10 +29,6 @@ function setCached(cacheKey, value) {
   legacyCache.set(cacheKey, value);
 }
 
-function clearLegacySegmentationCache() {
-  legacyCache.clear();
-}
-
 function buildSummaryProjectionPipeline(matchFilter) {
   return [
     { $match: matchFilter },
@@ -326,6 +322,5 @@ async function resolveLegacyAnnotationDoc(doc) {
 module.exports = {
   buildSummaryProjectionPipeline,
   resolveSegmentationSummaries,
-  resolveLegacyAnnotationDoc,
-  clearLegacySegmentationCache
+  resolveLegacyAnnotationDoc
 };

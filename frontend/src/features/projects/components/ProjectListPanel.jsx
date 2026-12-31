@@ -1,5 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Check, Edit2, Loader2, SplitSquareHorizontal, Trash2, X } from 'lucide-react';
+import ProjectTaskBadges from '../../../components/ProjectTaskBadges';
+import { hasTaskType, matchesTaskTypeFilter } from '../../../utils/projectTaskTypes';
 import { normalizeRatiosFromProject } from '../utils/projectSplit';
 
 function renderProjectPartSummary(project) {
@@ -25,8 +27,16 @@ function renderProjectPartSummary(project) {
   );
 }
 
+const FILTER_OPTIONS = [
+  ['all', 'Tất cả'],
+  ['classification', 'Classification'],
+  ['segmentation', 'Segmentation']
+];
+
 export default function ProjectListPanel({
   datasets,
+  taskTypeFilter = 'all',
+  onChangeTaskTypeFilter,
   selectedProjectId,
   editingId,
   editName,
@@ -39,19 +49,50 @@ export default function ProjectListPanel({
   onSaveEdit,
   onDeleteDataset
 }) {
+  const filteredDatasets = datasets.filter((dataset) => matchesTaskTypeFilter(dataset, taskTypeFilter));
+
   return (
-    <div className="bg-white border border-gray-200 rounded p-4">
-      <h2 className="font-bold mb-4">Danh sách dự án</h2>
-      {datasets.length === 0 ? (
-        <p className="text-gray-500 text-center py-8">Chưa có dự án nào. Thêm dự án mới ở trên.</p>
+    <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+        <h2 className="font-bold text-gray-900 dark:text-gray-100">Danh sách dự án</h2>
+        {onChangeTaskTypeFilter && (
+          <div className="flex flex-wrap gap-1" role="group" aria-label="Lọc dự án theo loại bài toán">
+            {FILTER_OPTIONS.map(([key, label]) => {
+              const count = datasets.filter((d) => matchesTaskTypeFilter(d, key)).length;
+              const active = taskTypeFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChangeTaskTypeFilter(key)}
+                  className={`px-2 py-1 rounded text-xs font-medium border transition-colors ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-700'
+                  }`}
+                >
+                  {label} ({count})
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      {filteredDatasets.length === 0 ? (
+        <p className="text-gray-500 text-center py-8">
+          {datasets.length === 0 ? 'Chưa có dự án nào. Thêm dự án mới ở trên.' : 'Không có dự án phù hợp bộ lọc.'}
+        </p>
       ) : (
         <div className="space-y-3">
-          {datasets.map((dataset) => (
+          {filteredDatasets.map((dataset) => (
             <div
               key={dataset._id}
               onClick={() => onSelectProject(dataset)}
               className={`flex justify-between items-center p-4 border rounded cursor-pointer transition-colors ${
-                selectedProjectId === dataset._id ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'
+                selectedProjectId === dataset._id
+                  ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40'
+                  : 'border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/60'
               }`}
             >
               {editingId === dataset._id ? (
@@ -61,7 +102,7 @@ export default function ProjectListPanel({
                     value={editName}
                     onChange={(event) => onChangeEditName(event.target.value)}
                     onKeyDown={(event) => event.key === 'Enter' && onSaveEdit(dataset._id)}
-                    className="flex-1 px-2 py-1 border border-blue-500 rounded focus:outline-none"
+                    className="flex-1 px-2 py-1 border border-blue-500 rounded focus:outline-none bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100"
                     autoFocus
                   />
                   <button
@@ -77,24 +118,29 @@ export default function ProjectListPanel({
                   </button>
                 </div>
               ) : (
-                <div className="flex-1">
-                  <div className="font-bold mb-1 text-gray-800">{dataset.name}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                    <div className="font-bold text-gray-800 dark:text-gray-100">{dataset.name}</div>
+                    <ProjectTaskBadges project={dataset} />
+                  </div>
                   <Link
-                    className="text-xs text-blue-600 hover:underline"
+                    className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
                     to={`/projects/${dataset._id}`}
                     onClick={(event) => event.stopPropagation()}
                   >
                     Mở không gian dự án →
                   </Link>
-                  <div className="text-sm text-gray-500">
+                  <div className="text-sm text-gray-500 dark:text-gray-400">
                     {dataset.imageCount} ảnh • {dataset.labels ? dataset.labels.length : 0} nhãn
                   </div>
                   <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 flex flex-wrap items-center gap-2">
                     <SplitSquareHorizontal className="w-3.5 h-3.5" />
                     {renderProjectPartSummary(dataset)}
-                    <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700">
-                      Duyệt Seg: ≥ {dataset.minSegmentationRaters ?? 1} người
-                    </span>
+                    {hasTaskType(dataset, 'segmentation') && (
+                      <span className="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700">
+                        Duyệt Seg: ≥ {dataset.minSegmentationRaters ?? 1} người
+                      </span>
+                    )}
                   </div>
                 </div>
               )}

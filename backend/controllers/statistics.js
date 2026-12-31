@@ -11,11 +11,13 @@ const { reviewFor } = require('../utils/segmentationReview');
 const { ANNOTATION_STATES, resolveAnnotationState, filterCompletedAnnotations } = require('../utils/segmentationState');
 const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
 const { normalizeId, getImagePartMap, getEffectiveProjectAccess } = require('../utils/projectAccess');
+const { resolveTaskTypesForProjects } = require('../utils/projectTaskTypes');
 const router = express.Router();
 
 router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
   try {
-    const projects = await Project.find().select('_id name').sort({ createdAt: -1 }).lean();
+    const projects = await Project.find().select('_id name taskTypes').sort({ createdAt: -1 }).lean();
+    const taskTypesMap = await resolveTaskTypesForProjects(projects);
     const projectId = { $in: projects.map(({ _id }) => _id) };
     const [images, summaries] = await Promise.all([
       Image.aggregate([
@@ -32,6 +34,7 @@ router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
     }
     const projectStatistics = projects.map((project) => ({
       ...project,
+      taskTypes: taskTypesMap.get(normalizeId(project._id)) || ['classification'],
       totalImages: 0,
       completedImages: 0,
       positiveImages: 0,
@@ -65,7 +68,8 @@ router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
 
 router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
-    const projects = await Project.find().select('_id name splitRatios splitPercent imagesPerPart partSequence +splitPending').sort({ createdAt: -1 }).lean();
+    const projects = await Project.find().select('_id name taskTypes splitRatios splitPercent imagesPerPart partSequence +splitPending').sort({ createdAt: -1 }).lean();
+    const taskTypesMap = await resolveTaskTypesForProjects(projects);
     const projectIds = projects.map((project) => project._id);
     const validProjectIds = new Set(projectIds.map(normalizeId));
     const images = projectIds.length > 0
@@ -186,6 +190,7 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
       return {
         _id: p._id,
         name: p.name,
+        taskTypes: taskTypesMap.get(projectId) || ['classification'],
         totalImages,
         labeledImages,
         unlabeledImages: Math.max(0, totalImages - labeledImages),

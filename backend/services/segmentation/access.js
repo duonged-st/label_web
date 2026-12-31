@@ -5,12 +5,7 @@ const Project = require('../../models/Project');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { buildClassCatalog } = require('../../utils/segmentationValidation');
 const { getEffectiveProjectAccess, normalizeRole } = require('../../utils/projectAccess');
-
-const fail = (status, message, extra = null) => {
-  const err = Object.assign(new Error(message), { status });
-  if (extra) Object.assign(err, extra);
-  throw err;
-};
+const { throwHttpError: fail } = require('../../utils/httpError');
 
 const requireReviewer = (user) => {
   if (!user) fail(401, 'Vui lòng đăng nhập.');

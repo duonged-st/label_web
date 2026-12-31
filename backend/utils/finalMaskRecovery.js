@@ -1,23 +1,14 @@
 const Image = require('../models/Image');
 const FinalMask = require('../models/FinalMask');
-const { minioClient, FINAL_MASK_BUCKET } = require('../config/minio');
+const { FINAL_MASK_BUCKET, removeMinioObjectSafe } = require('../config/minio');
 const { withProjectWriteLock, isProjectWriteLocked } = require('./projectWriteLock');
 
 const pendingRecoveryImageIds = new Set();
 
-const isMissingStorageError = (err) =>
-  Boolean(err && (err.code === 'NotFound' || err.code === 'NoSuchKey' || err.statusCode === 404));
-
-async function removeStorageObjectSafe(bucket, key) {
-  if (!key) return;
-  try {
-    await minioClient.removeObject(bucket || FINAL_MASK_BUCKET, key);
-  } catch (err) {
-    if (!isMissingStorageError(err)) {
-      console.warn(`Không thể dọn object MinIO ${key}:`, err.message);
-    }
-  }
-}
+const removeStorageObjectSafe = (bucket, key) =>
+  removeMinioObjectSafe(bucket || FINAL_MASK_BUCKET, key, {
+    onError: (err) => console.warn(`Không thể dọn object MinIO ${key}:`, err.message)
+  });
 
 async function cleanupFinalMaskKeys(bucket, keys) {
   await Promise.allSettled((keys || []).filter(Boolean).map((k) => removeStorageObjectSafe(bucket, k)));

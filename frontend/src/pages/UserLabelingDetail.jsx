@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { downloadCsv } from '../utils/api';
+import { downloadCsv, requestJson } from '../utils/api';
 import Navigation from '../components/Navigation';
 import AuthImage from '../components/AuthImage';
 import { ArrowLeft, Download, Loader2, Search } from 'lucide-react';
@@ -34,31 +34,30 @@ export default function UserLabelingDetail() {
   };
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchUserDetail = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch(`/api/statistics/user/${userId}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
+        const result = await requestJson(`/statistics/user/${userId}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setData({
+          userName: result.userName || 'Unknown User',
+          evaluations: result.evaluations || []
         });
-
-        if (response.ok) {
-          const result = await response.json();
-          setData({
-            userName: result.userName || 'Unknown User',
-            evaluations: result.evaluations || []
-          });
-        } else {
-          toast.error('Không thể tải dữ liệu người dùng.');
-        }
       } catch (error) {
-        console.error('Lỗi tải chi tiết người dùng:', error);
-        toast.error('Lỗi kết nối đến server.');
+        if (controller.signal.aborted) return;
+        if (error.status) {
+          toast.error('Không thể tải dữ liệu người dùng.');
+        } else {
+          console.error('Lỗi tải chi tiết người dùng:', error);
+          toast.error('Lỗi kết nối đến server.');
+        }
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     };
 
     fetchUserDetail();
+    return () => controller.abort();
   }, [userId]);
 
   const filteredEvaluations = data.evaluations.filter((evaluation) => {

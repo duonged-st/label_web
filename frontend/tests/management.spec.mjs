@@ -383,3 +383,81 @@ test('UserManagement preserves legacy single-part on role edit and requires expl
     confirmAllPartsProjectIds: [p2]
   });
 });
+
+test('ProjectManagement filters and updates taskTypes and Labeling keeps direct old-job links openable', async ({ page }) => {
+  await seedAdminAuth(page);
+  const clsId = '607f1f77bcf86cd799439301';
+  const bothId = '607f1f77bcf86cd799439302';
+  let projects = [
+    { _id: clsId, name: 'Legacy Cls Study', labels: ['Normal'], taskTypes: ['classification'], splitRatios: [100], splitPercent: 100, imageCount: 2, partCounts: { 1: 2 }, minSegmentationRaters: 1 },
+    { _id: bothId, name: 'Dual Study', labels: ['Lesion'], taskTypes: ['classification', 'segmentation'], splitRatios: [100], splitPercent: 100, imageCount: 1, partCounts: { 1: 1 }, minSegmentationRaters: 2 }
+  ];
+  const createPayloads = [];
+  const updatePayloads = [];
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === '/api/projects' && req.method() === 'GET') {
+      return route.fulfill({ json: projects });
+    }
+    if (url.pathname === '/api/projects' && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      createPayloads.push(body);
+      const created = { _id: '607f1f77bcf86cd799439303', ...body, imageCount: 0, partCounts: {} };
+      projects = [...projects, created];
+      return route.fulfill({ status: 201, json: { project: created } });
+    }
+    if (url.pathname === `/api/projects/${clsId}` && req.method() === 'PUT') {
+      const body = req.postDataJSON();
+      updatePayloads.push(body);
+      projects = projects.map((p) => (p._id === clsId ? { ...p, ...body } : p));
+      return route.fulfill({ json: { project: projects.find((p) => p._id === clsId), permissionsRevoked: false } });
+    }
+    if (url.pathname === '/api/users') {
+      return route.fulfill({ json: [] });
+    }
+    if (url.pathname === '/api/users/me/shuffle-seed') {
+      return route.fulfill({ json: { shuffleSeed: 'seed-1' } });
+    }
+    if (url.pathname === '/api/images') {
+      return route.fulfill({ json: { images: [], totalImages: 0, totalPages: 1 } });
+    }
+    if (url.pathname.startsWith('/api/segmentation/projects/')) {
+      return route.fulfill({ json: { images: [], classes: [{ id: 1, name: 'Normal', color: '#3b82f6', active: true }] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/project-management');
+  // Create card defaults to Classification and hides Tối thiểu (Seg) until Segmentation is checked
+  await expect(page.getByText('Tối thiểu (Seg):')).toHaveCount(0);
+  await page.getByPlaceholder('Nhập tên dự án mới...').fill('Only Cls New');
+  await page.getByRole('button', { name: 'Thêm', exact: true }).click();
+  await expect.poll(() => createPayloads.length).toBe(1);
+  expect(createPayloads[0].taskTypes).toEqual(['classification']);
+
+  // Filter list by Segmentation shows only Dual Study
+  const filterGroup = page.getByRole('group', { name: 'Lọc dự án theo loại bài toán' });
+  await filterGroup.getByRole('button', { name: /Segmentation/ }).click();
+  await expect(page.getByText('Dual Study')).toBeVisible();
+  await expect(page.getByText('Legacy Cls Study')).toHaveCount(0);
+  await filterGroup.getByRole('button', { name: /Tất cả/ }).click();
+
+  // Select Classification-only project -> hides Segmentation review config panel
+  await page.getByText('Legacy Cls Study').click();
+  await expect(page.getByText('Cấu hình duyệt Segmentation')).toHaveCount(0);
+
+  // Enable Segmentation via ProjectTaskTypesPanel
+  const taskPanel = page.locator('form', { has: page.getByRole('button', { name: 'Lưu loại dự án' }) });
+  await taskPanel.getByLabel('Segmentation').check();
+  await taskPanel.getByRole('button', { name: 'Lưu loại dự án' }).click();
+  await expect.poll(() => updatePayloads.length).toBe(1);
+  expect(updatePayloads[0]).toEqual({ taskTypes: ['classification', 'segmentation'] });
+
+  // Direct link to segmentation mode on a classification-only project still opens with warning banner
+  projects = projects.map((p) => (p._id === clsId ? { ...p, taskTypes: ['classification'] } : p));
+  await page.goto(`/labeling?project=${clsId}&mode=segmentation`);
+  await expect(page.getByRole('tab', { name: /Segmentation/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('status').filter({ hasText: 'không bật thẻ' })).toBeVisible();
+});

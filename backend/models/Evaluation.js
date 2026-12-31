@@ -8,5 +8,7 @@ const evaluationSchema = new mongoose.Schema({
 });
 
 evaluationSchema.index({ imageId: 1, userId: 1 }, { unique: true });
+evaluationSchema.index({ projectId: 1, userId: 1 });
+evaluationSchema.index({ userId: 1 });
 
 module.exports = mongoose.model('Evaluation', evaluationSchema);

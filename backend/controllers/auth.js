@@ -1,8 +1,6 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const fs = require('fs');
-const path = require('path');
 const User = require('../models/User');
 const { jwtSecret } = require('../config/security');
 const { validateAccountCredentials } = require('../utils/accountSecurity');
@@ -11,28 +9,6 @@ const { createLoginRateLimiter, createRegisterRateLimiter } = require('../middle
 const { record } = require('../utils/activity');
 const { sanitizeLogText, formatSafeError } = require('../utils/safeLog');
 const Presence = require('../models/ActivityPresence');
-
-const AUTH_LOG_DIR = path.join(__dirname, '..', 'logs');
-const AUTH_LOG_FILE = path.join(AUTH_LOG_DIR, 'auth.log');
-const AUTH_LOG_MAX_BYTES = Number(process.env.AUTH_LOG_MAX_BYTES) || 5 * 1024 * 1024;
-
-const rotateAuthLogIfNeeded = async () => {
-  const stat = await fs.promises.stat(AUTH_LOG_FILE).catch(() => null);
-  if (!stat || stat.size < AUTH_LOG_MAX_BYTES) return;
-  await fs.promises.rename(`${AUTH_LOG_FILE}.2`, `${AUTH_LOG_FILE}.3`).catch(() => {});
-  await fs.promises.rename(`${AUTH_LOG_FILE}.1`, `${AUTH_LOG_FILE}.2`).catch(() => {});
-  await fs.promises.rename(AUTH_LOG_FILE, `${AUTH_LOG_FILE}.1`).catch(() => {});
-};
-
-const appendAuthLogToFile = async (line) => {
-  try {
-    await fs.promises.mkdir(AUTH_LOG_DIR, { recursive: true });
-    await rotateAuthLogIfNeeded();
-    await fs.promises.appendFile(AUTH_LOG_FILE, `${line}\n`, 'utf8');
-  } catch (error) {
-    console.error('Lỗi ghi auth log ra file:', formatSafeError(error));
-  }
-};
 
 const formatHcmTimestamp = (date = new Date()) => {
   const formatter = new Intl.DateTimeFormat('sv-SE', {
@@ -68,7 +44,6 @@ const logAuthEvent = ({ type, username = 'unknown', role = 'unknown', reason = '
   const safeReason = reason ? ` reason=${sanitizeLogText(reason, 64)}` : '';
   const logLine = `[AUTH][${safeType}] user=${safeUser} role=${safeRole}${safeReason} ip=${ip} at=${at}`;
   console.log(logLine);
-  appendAuthLogToFile(logLine);
 };
 
 function createAuthRouter(options = {}) {

@@ -60,7 +60,7 @@ Phản hồi mẫu của `/api/health`:
 
 - Toàn bộ container dùng `restart: unless-stopped`: tự khởi động lại khi gặp lỗi hoặc khi host reboot, nhưng không tự bật lại nếu quản trị viên chủ động `docker compose stop`.
 - Docker logging driver cho tất cả container được giới hạn bằng `json-file` (`max-size: 10m`, `max-file: 5`) để tránh đầy ổ đĩa hệ thống.
-- File log xác thực ứng dụng (`backend/logs/auth.log`) tự xoay vòng khi vượt quá 5 MiB (giữ tối đa 3 bản lưu `.1`–`.3`).
+- Sự kiện xác thực ứng dụng (`[AUTH][...]`) được ghi ra stdout container (xoay vòng bởi Docker `json-file`) cùng `ActivityLog` trong MongoDB, đã làm sạch chống log injection qua `backend/utils/safeLog.js`.
 
 ---
 

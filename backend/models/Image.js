@@ -37,6 +37,7 @@ const imageSchema = new mongoose.Schema({
   uploadDate: { type: Date, default: Date.now }
 });
 imageSchema.index({ partId: 1, projectId: 1 });
+imageSchema.index({ projectId: 1, partId: 1, uploadDate: -1, _id: -1 });
 imageSchema.index({ projectId: 1, uploadDate: -1, _id: -1 });
 imageSchema.index({ uploadDate: -1, _id: -1 });
 module.exports = mongoose.model('Image', imageSchema);

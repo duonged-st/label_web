@@ -2,21 +2,17 @@ const Image = require('../models/Image');
 const Evaluation = require('../models/Evaluation');
 const Segmentation = require('../models/Segmentation');
 const FinalMask = require('../models/FinalMask');
-const { minioClient, BUCKET_NAME, FINAL_MASK_BUCKET } = require('../config/minio');
+const {
+  minioClient,
+  BUCKET_NAME,
+  FINAL_MASK_BUCKET,
+  isMinioNotFoundError: isObjectMissing,
+  removeMinioObjectSafe
+} = require('../config/minio');
 const { getImageObjectName } = require('./imageFile');
 
-const isObjectMissing = (error) =>
-  error && (error.code === 'NotFound' || error.code === 'NoSuchKey' || error.statusCode === 404);
-
-const removeObjectSafe = async (objectName, bucket = BUCKET_NAME) => {
-  if (!objectName) return;
-  try {
-    await minioClient.removeObject(bucket, objectName);
-  } catch (error) {
-    if (isObjectMissing(error)) return;
-    throw error;
-  }
-};
+const removeObjectSafe = (objectName, bucket = BUCKET_NAME) =>
+  removeMinioObjectSafe(bucket, objectName, { throwOnError: true });
 
 const cleanupFinalMaskObjects = async (imageId) => {
   const finalMasks = await FinalMask.find({ imageId })

@@ -1,6 +1,13 @@
 const { buildProjectParts, normalizeSplitRatios } = require('../../utils/projectAccess');
+const {
+  ALLOWED_PROJECT_TASK_TYPES,
+  DEFAULT_NEW_PROJECT_TASK_TYPES,
+  normalizeStoredTaskTypes,
+  validateTaskTypes,
+  resolveProjectTaskTypes
+} = require('../../utils/projectTaskTypes');
 
-const createHttpError = (status, message) => Object.assign(new Error(message), { status });
+const { createHttpError } = require('../../utils/httpError');
 
 const validateLabels = (labels) => {
   if (!Array.isArray(labels)) throw createHttpError(400, 'Danh sách nhãn phải là một mảng.');
@@ -316,6 +323,11 @@ const assertSplitFeasible = (imagesCount, nextBody, existingProject = {}) => {
 };
 
 module.exports = {
+  ALLOWED_PROJECT_TASK_TYPES,
+  DEFAULT_NEW_PROJECT_TASK_TYPES,
+  normalizeStoredTaskTypes,
+  validateTaskTypes,
+  resolveProjectTaskTypes,
   createHttpError,
   validateLabels,
   planLabelUpdate,

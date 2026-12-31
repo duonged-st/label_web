@@ -5,7 +5,9 @@ import Navigation from '../components/Navigation';
 import JobForm from '../components/JobForm';
 import { stageOf, stages } from '../utils/jobStatus';
 import JobList from '../components/JobList';
+import ProjectTaskBadges from '../components/ProjectTaskBadges';
 import { requestJson } from '../utils/api';
+import { getProjectTaskTypes, hasTaskType, matchesTaskTypeFilter } from '../utils/projectTaskTypes';
 
 const formatTime = new Intl.DateTimeFormat('vi-VN', {
   timeZone: 'Asia/Ho_Chi_Minh', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
@@ -45,6 +47,8 @@ function Progress({ label, value, total, color }) {
 }
 
 function ProjectCard({ project, current }) {
+  const showCls = hasTaskType(project, 'classification');
+  const showSeg = hasTaskType(project, 'segmentation');
   return (
     <div className="rounded-lg border bg-white p-5 space-y-4 h-full hover:border-blue-300">
       <div className="flex items-center gap-2">
@@ -52,9 +56,12 @@ function ProjectCard({ project, current }) {
         <h3 className="font-semibold truncate flex-1">{project.name}</h3>
         {!current && <ChevronRight size={17} className="text-gray-400"/>}
       </div>
-      <p className="text-xs text-gray-500">{project.total} ảnh · {project.labels.length} nhãn</p>
-      <Progress label="Classification" value={project.classification} total={project.total} color="bg-blue-600"/>
-      <Progress label="Segmentation" value={project.segmentation} total={project.total} color="bg-emerald-500"/>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-gray-500">{project.total} ảnh · {project.labels.length} nhãn</p>
+        <ProjectTaskBadges project={project} />
+      </div>
+      {showCls && <Progress label="Classification" value={project.classification} total={project.total} color="bg-blue-600"/>}
+      {showSeg && <Progress label="Segmentation" value={project.segmentation} total={project.total} color="bg-emerald-500"/>}
     </div>
   );
 }
@@ -66,6 +73,7 @@ export default function Workspace({ personal }) {
   const [tick, setTick] = useState(0);
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
+  const [taskFilter, setTaskFilter] = useState('all');
   const reload = () => setTick(value => value + 1);
 
   useEffect(() => {
@@ -90,17 +98,22 @@ export default function Workspace({ personal }) {
   const visible = jobs.filter(job => (!projectId || job.projectId === projectId) &&
     (!personal || job.isOwner || job.assignedReviewer));
   const sum = key => scope.reduce((total, p) => total + p[key], 0);
+  const showCls = !project || hasTaskType(project, 'classification');
+  const showSeg = !project || hasTaskType(project, 'segmentation');
   const metrics = [
     ['Tổng ảnh', sum('total'), Images, 'bg-slate-100 text-slate-600'],
-    ['Đã gán theo lớp', sum('classification'), Tags, 'bg-blue-50 text-blue-600'],
-    ['Đã gán theo vùng', sum('segmentation'), ScanSearch, 'bg-emerald-50 text-emerald-600'],
+    ...(showCls ? [['Đã gán theo lớp', sum('classification'), Tags, 'bg-blue-50 text-blue-600']] : []),
+    ...(showSeg ? [['Đã gán theo vùng', sum('segmentation'), ScanSearch, 'bg-emerald-50 text-emerald-600']] : []),
     ['Việc chờ duyệt', visible.filter(job => stageOf(job) === 'submitted').length, Clock3, 'bg-amber-50 text-amber-600']
   ];
-  const matches = projects.filter(p => p.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const matches = projects.filter(p =>
+    p.name.toLowerCase().includes(search.trim().toLowerCase()) && matchesTaskTypeFilter(p, taskFilter)
+  );
   const links = [
-    ['Quản lý ảnh', '/image-management'], ['Classification', '/labeling?mode=classification'],
-    ['Segmentation', '/labeling?mode=segmentation'],
-    ...(['admin', 'reviewer'].includes(role) ? [['Duyệt Segmentation', '/segmentation-review']] : []),
+    ['Quản lý ảnh', '/image-management'],
+    ...(showCls ? [['Classification', '/labeling?mode=classification']] : []),
+    ...(showSeg ? [['Segmentation', '/labeling?mode=segmentation']] : []),
+    ...(showSeg && ['admin', 'reviewer'].includes(role) ? [['Duyệt Segmentation', '/segmentation-review']] : []),
     ...(admin ? [['Upload ảnh', '/dashboard']] : [])
   ];
   return (
@@ -110,7 +123,10 @@ export default function Workspace({ personal }) {
         {projectId && <Link to="/overview" className="text-sm text-blue-700 hover:underline">← Tổng quan</Link>}
         <header className="flex gap-3 items-center flex-wrap pl-12 lg:pl-0">
           <div className="mr-auto">
-            <h1 className="font-bold text-2xl break-words">{project?.name || (personal ? 'Công việc của tôi' : 'Tổng quan')}</h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="font-bold text-2xl break-words">{project?.name || (personal ? 'Công việc của tôi' : 'Tổng quan')}</h1>
+              {project && <ProjectTaskBadges project={project} />}
+            </div>
             {!personal && <p className="text-sm text-gray-500 mt-1">{admin ? 'Tiến độ của cả nhóm' : 'Tiến độ cá nhân trên các ảnh được phân quyền'}</p>}
           </div>
           {!personal && !projectId && <Link to="/my-work" className="flex items-center gap-1 text-sm font-medium text-blue-700 hover:underline">Công việc của tôi <ArrowRight size={15}/></Link>}
@@ -147,7 +163,19 @@ export default function Workspace({ personal }) {
                 <section className="min-w-0">
                   <div className="flex gap-2 flex-wrap items-center justify-between mb-3">
                     <h2 className="font-semibold">Tiến độ dự án ({matches.length})</h2>
-                    <input type="search" className="text-sm border rounded-md px-3 py-2 max-w-full" placeholder="Tìm dự án…" aria-label="Tìm dự án" value={search} onChange={e => setSearch(e.target.value)}/>
+                    <div className="flex flex-wrap gap-2 items-center">
+                      <select
+                        aria-label="Lọc dự án theo loại"
+                        className="text-sm border rounded-md px-2.5 py-2 bg-white"
+                        value={taskFilter}
+                        onChange={e => setTaskFilter(e.target.value)}
+                      >
+                        <option value="all">Mọi loại ({projects.length})</option>
+                        <option value="classification">Classification ({projects.filter(p => hasTaskType(p, 'classification')).length})</option>
+                        <option value="segmentation">Segmentation ({projects.filter(p => hasTaskType(p, 'segmentation')).length})</option>
+                      </select>
+                      <input type="search" className="text-sm border rounded-md px-3 py-2 max-w-full" placeholder="Tìm dự án…" aria-label="Tìm dự án" value={search} onChange={e => setSearch(e.target.value)}/>
+                    </div>
                   </div>
                   <div className="grid sm:grid-cols-2 gap-4">
                     {matches.map(p =>
@@ -157,7 +185,7 @@ export default function Workspace({ personal }) {
                 </section>
                 <RecentUpdates jobs={jobs} projects={projects}/>
               </div>}
-            {creating && project && admin && <JobForm projectId={projectId} projectName={project.name} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); reload(); }}/>}
+            {creating && project && admin && <JobForm projectId={projectId} projectName={project.name} taskTypes={getProjectTaskTypes(project)} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); reload(); }}/>}
           </>}
       </main>
     </div>

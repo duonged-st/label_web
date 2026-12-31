@@ -4,6 +4,7 @@ const AiModel = require('../../models/AiModel');
 const Image = require('../../models/Image');
 const Evaluation = require('../../models/Evaluation');
 const User = require('../../models/User');
+const AnnotationJob = require('../../models/AnnotationJob');
 const { createHttpError } = require('./projectValidation');
 
 const AI_MODEL_POPULATE_FIELDS = 'name dbVersion minioPath bucketName labelMap';
@@ -33,11 +34,6 @@ const listProjectsByQuery = (query, selectFields = null) => {
     .populate('aiModelId', AI_MODEL_POPULATE_FIELDS)
     .sort({ createdAt: -1 });
 };
-
-const findLegacyProjectIdsForProjects = (projectIds) => Image.distinct('projectId', {
-  projectId: { $in: projectIds },
-  partId: null
-});
 
 const getProjectImagePartCounts = (projectIds) => Image.aggregate([
   { $match: { projectId: { $in: projectIds } } },
@@ -305,6 +301,8 @@ const removeProjectFromUsers = async (projectId) => {
   );
 };
 
+const deleteProjectJobs = (projectId) => AnnotationJob.deleteMany({ projectId });
+
 const deleteProjectById = (projectId) => Project.findByIdAndDelete(projectId);
 
 module.exports = {
@@ -315,7 +313,6 @@ module.exports = {
   createProjectDoc,
   listProjectsByQuery,
   getProjectImagePartCounts,
-  findLegacyProjectIdsForProjects,
   findProjectImagesForPartComputation,
   countProjectImages,
   findProjectImageParts,
@@ -329,6 +326,7 @@ module.exports = {
   restoreProjectSnapshot,
   grantUserProjectAccessAtomic,
   findRefreshedUser,
+  deleteProjectJobs,
   removeProjectFromUsers,
   deleteProjectById
 };

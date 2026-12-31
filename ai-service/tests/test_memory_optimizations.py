@@ -869,6 +869,25 @@ class ExifAndLowMemResizeTests(unittest.TestCase):
             t.join(timeout=30)
         self.assertEqual(errors, [])
 
+    def test_health_uses_get_minio_client_without_reconnect_arg(self):
+        import inspect
+        from flask import Flask
+        from service import api, runtime
+
+        self.assertEqual(list(inspect.signature(runtime.get_minio_client).parameters.keys()), [])
+
+        app = Flask(__name__)
+        api.register_routes(app)
+        client = app.test_client()
+        token = "t" * 32
+        with patch.object(api, "AI_SERVICE_TOKEN", token), \
+             patch.object(api, "get_minio_client", return_value=object()) as mock_get:
+            resp = client.get("/health", headers={"X-AI-Service-Token": token})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertTrue(body["minio_connected"])
+        mock_get.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

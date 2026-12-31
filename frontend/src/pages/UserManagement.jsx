@@ -3,99 +3,14 @@ import Navigation from '../components/Navigation';
 import ChangePasswordDialog from '../components/ChangePasswordDialog';
 import { KeyRound, Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
 import { toast } from '../utils/toast';
-
-const normalizeProjectId = (value) => {
-  const raw = value && typeof value === 'object' && value._id !== undefined ? value._id : value;
-  const text = String(raw || '').trim();
-  return /^[a-f0-9]{24}$/i.test(text) ? text.toLowerCase() : text;
-};
-
-const getEffectiveSplitRatios = (project) => {
-  const ratios = Array.isArray(project?.splitRatios)
-    ? project.splitRatios.map(Number).filter((r) => Number.isInteger(r) && r >= 10 && r <= 100 && r % 10 === 0)
-    : [];
-  const ratioSum = ratios.reduce((sum, r) => sum + r, 0);
-  if (ratios.length > 0 && ratioSum === 100) return ratios;
-  return Number(project?.splitPercent || 100) >= 100
-    ? [100]
-    : [Number(project.splitPercent), 100 - Number(project.splitPercent)];
-};
-
-const isSinglePartProject = (project) => {
-  if (!project || project.splitPending) return false;
-  const imagesPerPart = Number(project.imagesPerPart);
-  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
-  const effectiveRatios = getEffectiveSplitRatios(project);
-  return effectiveRatios.length === 1 && effectiveRatios[0] === 100 && Number(project.partSequence || 0) <= 1;
-};
-
-const getProjectPartIds = (project) => {
-  const partCounts = project?.partCounts;
-  if (partCounts && typeof partCounts === 'object') {
-    const validKeys = Object.keys(partCounts)
-      .filter((key) => key && key !== 'null' && key !== 'undefined')
-      .sort((a, b) => Number(a) - Number(b));
-    if (validKeys.length > 0) return validKeys;
-  }
-
-  const imagesPerPart = Number(project?.imagesPerPart);
-  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) {
-    const count = Math.max(1, Number(project?.partSequence || 1));
-    return Array.from({ length: count }, (_, idx) => String(idx + 1));
-  }
-
-  const effectiveRatios = getEffectiveSplitRatios(project);
-  return effectiveRatios.length <= 1
-    ? ['1']
-    : Array.from({ length: effectiveRatios.length }, (_, idx) => String(idx + 1));
-};
-
-const getUserValidPartsByProject = (user, projects = []) => {
-  const projectMap = new Map(projects.map((project) => [normalizeProjectId(project), project]));
-  const permissionMap = new Map(
-    (Array.isArray(user?.projectPermissions) ? user.projectPermissions : [])
-      .map((entry) => [
-        normalizeProjectId(entry?.projectId),
-        Array.isArray(entry?.partIds) ? entry.partIds.map((partId) => String(partId ?? '').trim()).filter(Boolean) : []
-      ])
-      .filter(([id]) => Boolean(id))
-  );
-
-  const allowedIds = Array.from(new Set(
-    (Array.isArray(user?.allowedProjects) ? user.allowedProjects : [])
-      .map(normalizeProjectId)
-      .filter(Boolean)
-  ));
-
-  const result = {};
-  for (const projectId of allowedIds) {
-    const project = projectMap.get(projectId);
-    if (permissionMap.has(projectId)) {
-      const partIds = Array.from(new Set(permissionMap.get(projectId)));
-      if (partIds.length === 0) continue;
-      const partCounts = project?.partCounts;
-      const validPartIds = partCounts && typeof partCounts === 'object' && Object.keys(partCounts).length > 0
-        ? partIds.filter((partId) => Object.prototype.hasOwnProperty.call(partCounts, partId))
-        : partIds;
-      if (validPartIds.length > 0) {
-        result[projectId] = validPartIds.sort((a, b) => Number(a) - Number(b));
-      }
-      continue;
-    }
-    if (project && isSinglePartProject(project)) {
-      result[projectId] = ['1'];
-    }
-  }
-  return result;
-};
-
-const getEffectiveUserProjectIds = (user, projects = []) => (
-  Object.keys(getUserValidPartsByProject(user, projects))
-);
-
-const sortPartIds = (partIds = []) => (
-  Array.from(new Set(partIds.map(String))).sort((a, b) => Number(a) - Number(b))
-);
+import { requestJson } from '../utils/api';
+import {
+  normalizeProjectId,
+  sortPartIds,
+  getProjectPartIds,
+  getUserValidPartsByProject,
+  getEffectiveUserProjectIds
+} from '../features/projects/utils/projectSplit';
 
 export default function UserManagement() {
   const [users, setUsers] = useState([]);
@@ -128,17 +43,13 @@ export default function UserManagement() {
     setIsLoading(true);
 
     try {
-      const token = localStorage.getItem('token');
-
-      const headers = { 'Authorization': `Bearer ${token}` };
-
-      const [usersRes, projectsRes] = await Promise.all([
-        fetch('/api/users', { headers }),
-        fetch('/api/projects', { headers })
+      const [usersRes, projectsRes] = await Promise.allSettled([
+        requestJson('/users'),
+        requestJson('/projects')
       ]);
 
-      if (usersRes.ok) setUsers(await usersRes.json());
-      if (projectsRes.ok) setProjects(await projectsRes.json());
+      if (usersRes.status === 'fulfilled') setUsers(usersRes.value);
+      if (projectsRes.status === 'fulfilled') setProjects(projectsRes.value);
     } catch (error) {
       console.error('Lỗi lấy dữ liệu:', error);
     } finally {
@@ -295,13 +206,6 @@ export default function UserManagement() {
     setIsLoading(true);
 
     try {
-      const token = localStorage.getItem('token');
-
-      const headers = { 
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}` 
-      };
-
       toastId = toast.loading(isAddingNew ? 'Đang tạo tài khoản...' : 'Đang cập nhật người dùng...');
       if (isAddingNew) {
         const payload = {
@@ -317,21 +221,13 @@ export default function UserManagement() {
         if (confirmAllPartsProjectIds.length > 0) {
           payload.confirmAllPartsProjectIds = confirmAllPartsProjectIds;
         }
-        const response = await fetch('/api/users', {
+        await requestJson('/users', {
           method: 'POST',
-          headers,
           body: JSON.stringify(payload)
         });
-
-        if (response.ok) {
-          toast.update(toastId, { type: 'success', message: 'Thêm người dùng mới thành công!' });
-          fetchData();
-          handleCloseModal();
-        } else {
-          const data = await response.json();
-          toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
-        }
-
+        toast.update(toastId, { type: 'success', message: 'Thêm người dùng mới thành công!' });
+        fetchData();
+        handleCloseModal();
       } else if (editingUser) {
         const payload = { role: formRole, allowedProjects: formDatasets };
         if (explicitPermissions.length > 0) {
@@ -343,24 +239,21 @@ export default function UserManagement() {
         if (confirmAllPartsProjectIds.length > 0) {
           payload.confirmAllPartsProjectIds = confirmAllPartsProjectIds;
         }
-        const response = await fetch(`/api/users/${editingUser._id}`, {
+        await requestJson(`/users/${editingUser._id}`, {
           method: 'PUT',
-          headers,
           body: JSON.stringify(payload)
         });
-
-        if (response.ok) {
-          toast.update(toastId, { type: 'success', message: 'Cập nhật người dùng thành công!' });
-          fetchData();
-          handleCloseModal();
-        } else {
-          const data = await response.json();
-          toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
-        }
+        toast.update(toastId, { type: 'success', message: 'Cập nhật người dùng thành công!' });
+        fetchData();
+        handleCloseModal();
       }
     } catch (error) {
-      console.error('Lỗi khi lưu:', error);
-      toast.update(toastId, { type: 'error', message: 'Có lỗi xảy ra!' });
+      if (error.status) {
+        toast.update(toastId, { type: 'error', message: `Lỗi: ${error.serverMessage || error.message}` });
+      } else {
+        console.error('Lỗi khi lưu:', error);
+        toast.update(toastId, { type: 'error', message: 'Có lỗi xảy ra!' });
+      }
     } finally {
       setDeletingUserId(null);
       setIsLoading(false);
@@ -375,22 +268,16 @@ export default function UserManagement() {
     setIsLoading(true);
 
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/users/${userId}`, {
-        method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-
-      if (response.ok) {
-        toast.update(toastId, { type: 'success', message: 'Đã xóa người dùng thành công!' });
-        fetchData();
-      } else {
-        const data = await response.json();
-        toast.update(toastId, { type: 'error', message: `Lỗi: ${data.message}` });
-      }
+      await requestJson(`/users/${userId}`, { method: 'DELETE' });
+      toast.update(toastId, { type: 'success', message: 'Đã xóa người dùng thành công!' });
+      fetchData();
     } catch (error) {
-      console.error('Lỗi xóa user:', error);
-      toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến máy chủ!' });
+      if (error.status) {
+        toast.update(toastId, { type: 'error', message: `Lỗi: ${error.serverMessage || error.message}` });
+      } else {
+        console.error('Lỗi xóa user:', error);
+        toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến máy chủ!' });
+      }
     } finally {
       setDeletingUserId(null);
       setIsLoading(false);

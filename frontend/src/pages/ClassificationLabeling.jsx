@@ -18,6 +18,7 @@ import { toast } from '../utils/toast';
 import AuthImage from '../components/AuthImage';
 import { usePrefetchImage } from '../utils/authImage';
 import { useJobScope } from '../utils/useJobScope';
+import { requestJson } from '../utils/api';
 
 const AUTO_ADVANCE_KEY = 'labelweb:classification:autoAdvance';
 
@@ -62,24 +63,19 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
   };
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchShuffleSeed = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch('/api/users/me/shuffle-seed', {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (response.ok) {
-          const data = await response.json();
-          setShuffleSeed(data.shuffleSeed || '');
-        } else {
-          setShuffleSeed('fallback-seed');
-        }
+        const data = await requestJson('/users/me/shuffle-seed', { signal: controller.signal });
+        if (!controller.signal.aborted) setShuffleSeed(data.shuffleSeed || '');
       } catch (error) {
-        console.error('Lỗi lấy seed trộn ảnh:', error);
+        if (controller.signal.aborted) return;
+        if (!error.status) console.error('Lỗi lấy seed trộn ảnh:', error);
         setShuffleSeed('fallback-seed');
       }
     };
     fetchShuffleSeed();
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -97,7 +93,7 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
   }, [selectedProjectId, projects]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
 
     const checkLoadedModel = async () => {
       if (!aiModelInfo?.id) {
@@ -106,22 +102,20 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
       }
 
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch(`/api/ai-models/${aiModelInfo.id}/status`, {
-          headers: { Authorization: `Bearer ${token}` }
+        const data = await requestJson(`/ai-models/${aiModelInfo.id}/status`, {
+          signal: controller.signal
         });
-        const data = await response.json().catch(() => ({}));
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
 
-        const loaded = response.ok && Boolean(data.loaded);
+        const loaded = Boolean(data.loaded);
         setIsAiModelLoaded(loaded);
         if (!loaded) {
           setAiSuggestions([]);
           setPredictionError('');
         }
       } catch (error) {
-        if (cancelled) return;
-        console.error('Lỗi kiểm tra trạng thái model:', error);
+        if (controller.signal.aborted) return;
+        if (!error.status) console.error('Lỗi kiểm tra trạng thái model:', error);
         setIsAiModelLoaded(false);
         setAiSuggestions([]);
         setPredictionError('');
@@ -129,9 +123,7 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
     };
 
     checkLoadedModel();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [aiModelInfo?.id]);
 
   useEffect(() => {
@@ -143,13 +135,10 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
     const fetchImages = async () => {
       setIsFetchingImages(true);
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch(`/api/images?projectId=${selectedProjectId}&limit=all&personal=true`, {
-          headers: { Authorization: `Bearer ${token}` },
+        const data = await requestJson(`/images?projectId=${selectedProjectId}&limit=all&personal=true`, {
           signal: controller.signal
         });
-        const data = await response.json();
-        if (response.ok && !controller.signal.aborted) {
+        if (!controller.signal.aborted) {
           const rows = data.images || [];
           const fetchedImages = shuffleWithSeed(scope ? scope.filter(rows) : rows, shuffleSeed);
           const requested = fetchedImages.find(img => img._id === requestedImage.current);
@@ -165,7 +154,7 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
           setSelectedLabels([]);
         }
       } catch (error) {
-        if (error.name !== 'AbortError') {
+        if (error.name !== 'AbortError' && !error.status) {
           console.error('Lỗi tải danh sách ảnh:', error);
           toast.error('Không thể tải danh sách ảnh.');
         }
@@ -217,22 +206,21 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
     setPredictionError('');
 
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`/api/ai-models/${modelId}/predict`, {
+      const data = await requestJson(`/ai-models/${modelId}/predict`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
         body: JSON.stringify({ imageId }),
         signal: controller.signal
       });
 
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const msg = String(data.message || '');
+      const predictions = Array.isArray(data.predictions) ? data.predictions : [];
+      const sorted = [...predictions].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+      setAiSuggestions(sorted);
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      if (error.status) {
+        const msg = String(error.serverMessage || '');
         const isNotLoaded =
-          response.status === 409 ||
+          error.status === 409 ||
           msg.includes('chưa được nạp') ||
           msg.includes('load lại model') ||
           msg.includes('chưa được load');
@@ -247,12 +235,6 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
         setPredictionError(msg || 'Không thể lấy gợi ý từ model.');
         return;
       }
-
-      const predictions = Array.isArray(data.predictions) ? data.predictions : [];
-      const sorted = [...predictions].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
-      setAiSuggestions(sorted);
-    } catch (error) {
-      if (error.name === 'AbortError') return;
       console.error('Lỗi predict:', error);
       setPredictionError('Không thể kết nối đến AI service.');
     } finally {
@@ -290,49 +272,43 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
 
     setIsLoading(true);
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch('/api/evaluate', {
+      await requestJson('/evaluate', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
         body: JSON.stringify({
           imageId: currentImage._id,
           projectId: selectedProjectId,
           finalLabels: labelsToSave
         })
       });
-      const data = await response.json().catch(() => ({}));
-      if (response.ok) {
-        const newImages = images.map((img) =>
-          img._id === currentImage._id
-            ? { ...img, status: 'Đã gán', finalLabels: labelsToSave }
-            : img
-        );
-        setImages(newImages);
-        setSelectedLabels(labelsToSave);
+      const newImages = images.map((img) =>
+        img._id === currentImage._id
+          ? { ...img, status: 'Đã gán', finalLabels: labelsToSave }
+          : img
+      );
+      setImages(newImages);
+      setSelectedLabels(labelsToSave);
 
-        const nextCandidateList = filterImagesByStatus(newImages, statusFilter);
-        const remainingUnlabeled = newImages.filter((img) => img.status !== 'Đã gán').length;
-        const nextId = autoAdvance
-          ? findNextImageId(nextCandidateList, currentImage._id, { preferUnlabeled: true })
-          : null;
+      const nextCandidateList = filterImagesByStatus(newImages, statusFilter);
+      const remainingUnlabeled = newImages.filter((img) => img.status !== 'Đã gán').length;
+      const nextId = autoAdvance
+        ? findNextImageId(nextCandidateList, currentImage._id, { preferUnlabeled: true })
+        : null;
 
-        if (autoAdvance && nextId && nextId !== currentImage._id) {
-          setSelectedImageId(nextId);
-          toast.success(`Đã lưu "${labelsToSave.join(', ')}" — chuyển ảnh tiếp theo.`);
-        } else if (remainingUnlabeled === 0) {
-          toast.success(`Đã lưu "${labelsToSave.join(', ')}" · Hoàn thành tất cả ảnh!`);
-        } else {
-          toast.success(`Đã lưu nhãn "${labelsToSave.join(', ')}" cho ${getFileName(currentImage)}.`);
-        }
+      if (autoAdvance && nextId && nextId !== currentImage._id) {
+        setSelectedImageId(nextId);
+        toast.success(`Đã lưu "${labelsToSave.join(', ')}" — chuyển ảnh tiếp theo.`);
+      } else if (remainingUnlabeled === 0) {
+        toast.success(`Đã lưu "${labelsToSave.join(', ')}" · Hoàn thành tất cả ảnh!`);
       } else {
-        toast.error(data.message || 'Lỗi khi lưu nhãn!');
+        toast.success(`Đã lưu nhãn "${labelsToSave.join(', ')}" cho ${getFileName(currentImage)}.`);
       }
     } catch (error) {
-      console.error('Lỗi:', error);
-      toast.error('Không thể kết nối đến máy chủ để lưu nhãn.');
+      if (error.status) {
+        toast.error(error.serverMessage || 'Lỗi khi lưu nhãn!');
+      } else {
+        console.error('Lỗi:', error);
+        toast.error('Không thể kết nối đến máy chủ để lưu nhãn.');
+      }
     } finally {
       setIsLoading(false);
     }
@@ -377,26 +353,22 @@ export default function ClassificationLabeling({ projects, selectedProjectId, se
       if (!window.confirm('Ảnh này đã lưu nhãn. Bạn có chắc muốn xóa nhãn trên hệ thống?')) return;
       setIsResetting(true);
       try {
-        const token = localStorage.getItem('token');
-        const response = await fetch(`/api/evaluate/${currentImage._id}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (response.ok) {
-          const newImages = images.map((img) =>
-            img._id === currentImage._id
-              ? { ...img, status: 'Chưa gán', finalLabels: [] }
-              : img
-          );
-          setImages(newImages);
-          setSelectedLabels([]);
-          toast.info(`Đã xóa nhãn đã lưu của ${getFileName(currentImage)}.`);
-        } else {
-          toast.error('Không thể xóa nhãn trên hệ thống.');
-        }
+        await requestJson(`/evaluate/${currentImage._id}`, { method: 'DELETE' });
+        const newImages = images.map((img) =>
+          img._id === currentImage._id
+            ? { ...img, status: 'Chưa gán', finalLabels: [] }
+            : img
+        );
+        setImages(newImages);
+        setSelectedLabels([]);
+        toast.info(`Đã xóa nhãn đã lưu của ${getFileName(currentImage)}.`);
       } catch (error) {
-        console.error('Lỗi reset nhãn:', error);
-        toast.error('Không thể kết nối đến máy chủ.');
+        if (error.status) {
+          toast.error('Không thể xóa nhãn trên hệ thống.');
+        } else {
+          console.error('Lỗi reset nhãn:', error);
+          toast.error('Không thể kết nối đến máy chủ.');
+        }
       } finally {
         setIsResetting(false);
       }

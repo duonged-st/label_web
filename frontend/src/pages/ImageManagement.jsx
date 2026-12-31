@@ -5,6 +5,7 @@ import { useImageManagement } from '../features/images/hooks/useImageManagement'
 import ImageFilterBar from '../features/images/components/ImageFilterBar';
 import ImageGridCard from '../features/images/components/ImageGridCard';
 import ImagePagination from '../features/images/components/ImagePagination';
+import { getProjectTaskTypes } from '../utils/projectTaskTypes';
 
 export default function ImageManagement() {
   const state = useImageManagement();
@@ -72,18 +73,23 @@ export default function ImageManagement() {
         ) : (
           <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {state.images.map((image) => (
-                <ImageGridCard
-                  key={image._id}
-                  image={image}
-                  filterAnnotationType={state.filterAnnotationType}
-                  isAdmin={state.isAdmin}
-                  currentRole={state.currentRole}
-                  isSelected={state.selectedImages.includes(image._id)}
-                  hasDraft={state.drafts.has(image._id)}
-                  onToggleSelect={state.toggleImageSelection}
-                />
-              ))}
+              {state.images.map((image) => {
+                const projectId = String(image.projectId?._id || image.projectId || '');
+                const fullProject = state.projectsById.get(projectId) || image.projectId;
+                return (
+                  <ImageGridCard
+                    key={image._id}
+                    image={image}
+                    projectTaskTypes={getProjectTaskTypes(fullProject)}
+                    filterAnnotationType={state.filterAnnotationType}
+                    isAdmin={state.isAdmin}
+                    currentRole={state.currentRole}
+                    isSelected={state.selectedImages.includes(image._id)}
+                    hasDraft={state.drafts.has(image._id)}
+                    onToggleSelect={state.toggleImageSelection}
+                  />
+                );
+              })}
             </div>
 
             {!state.isLoading && state.images.length === 0 && (

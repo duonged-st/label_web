@@ -1,14 +1,11 @@
 const path = require('path');
 const fs = require('fs');
 const { randomUUID } = require('node:crypto');
-const { minioClient } = require('../../config/minio');
+const { minioClient, removeMinioObjectSafe } = require('../../config/minio');
 
 // Loại file được phép upload cho AI model
 const ACCEPTED_MODEL_EXTENSIONS = ['.pt', '.pth', '.onnx', '.pb', '.h5', '.keras', '.safetensors', '.bin'];
 const MINIO_BUCKET = String(process.env.AI_MODEL_BUCKET || 'aimodels').trim() || 'aimodels';
-
-const isNotFoundError = (error) =>
-  Boolean(error && (error.code === 'NotFound' || error.code === 'NoSuchKey' || error.statusCode === 404));
 
 const normalizeLabelMap = (labels) => {
   const normalized = {};
@@ -36,17 +33,11 @@ const putModelLabels = async (bucketName, modelPath, labels) => {
   await minioClient.putObject(bucketName, labelObjectName(modelPath), content, content.length);
 };
 
-const removeObjectSafe = async (bucketName, objectName, { throwOnError = false, errorMessage = null } = {}) => {
-  try {
-    await minioClient.removeObject(bucketName, objectName);
-  } catch (error) {
-    if (isNotFoundError(error)) return;
-    if (throwOnError) throw error;
-    if (errorMessage) {
-      console.error(errorMessage, error);
-    }
-  }
-};
+const removeObjectSafe = (bucketName, objectName, { throwOnError = false, errorMessage = null } = {}) =>
+  removeMinioObjectSafe(bucketName, objectName, {
+    throwOnError,
+    onError: errorMessage ? (error) => console.error(errorMessage, error) : null
+  });
 
 const uploadModelToStorage = async (file, labelMap) => {
   const minioPath = `${randomUUID()}-${file.originalname}`;

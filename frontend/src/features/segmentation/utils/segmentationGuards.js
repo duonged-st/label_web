@@ -1,12 +1,5 @@
 import { SegmentationProjectImagesSchema, SegmentationProjectMetadataSchema } from './segmentationSchemas.js';
 
-export const PROJECT_LOAD_STATUS = Object.freeze({
-  IDLE: 'idle',
-  LOADING: 'loading',
-  SUCCESS: 'success',
-  ERROR: 'error'
-});
-
 export function parseSegmentationProject(data, metadata) {
   const list = SegmentationProjectImagesSchema.safeParse(data);
   const project = SegmentationProjectMetadataSchema.safeParse(metadata);
@@ -22,54 +15,6 @@ export function parseSegmentationProject(data, metadata) {
     classes,
     activeClassId: classes.find((item) => item.active)?.id ?? null,
     selectedImageId: images[0]?._id || ''
-  };
-}
-
-export function resolveSegmentationProjectState({
-  active,
-  selectedProjectId,
-  loadedProjectId,
-  loadStatus,
-  loadProjectId
-}) {
-  if (!selectedProjectId) {
-    return {
-      status: PROJECT_LOAD_STATUS.IDLE,
-      isProjectReady: false,
-      listLoading: false,
-      hasError: false
-    };
-  }
-  const matchesSelected = loadProjectId === selectedProjectId;
-  if (matchesSelected && loadStatus === PROJECT_LOAD_STATUS.SUCCESS && loadedProjectId === selectedProjectId) {
-    return {
-      status: PROJECT_LOAD_STATUS.SUCCESS,
-      isProjectReady: true,
-      listLoading: false,
-      hasError: false
-    };
-  }
-  if (matchesSelected && loadStatus === PROJECT_LOAD_STATUS.ERROR) {
-    return {
-      status: PROJECT_LOAD_STATUS.ERROR,
-      isProjectReady: false,
-      listLoading: false,
-      hasError: true
-    };
-  }
-  if (!active) {
-    return {
-      status: PROJECT_LOAD_STATUS.IDLE,
-      isProjectReady: false,
-      listLoading: false,
-      hasError: false
-    };
-  }
-  return {
-    status: PROJECT_LOAD_STATUS.LOADING,
-    isProjectReady: false,
-    listLoading: true,
-    hasError: false
   };
 }
 

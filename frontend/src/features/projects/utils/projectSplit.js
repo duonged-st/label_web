@@ -127,3 +127,85 @@ export const formatPermissionSummary = (user, selectedProject, savedParts) => {
 
   return labels.length > 0 ? labels.join(', ') : 'Chưa được cấp phần';
 };
+
+export const normalizeProjectId = (value) => {
+  const raw = value && typeof value === 'object' && value._id !== undefined ? value._id : value;
+  const text = String(raw || '').trim();
+  return /^[a-f0-9]{24}$/i.test(text) ? text.toLowerCase() : text;
+};
+
+export const sortPartIds = (partIds = []) => (
+  Array.from(new Set(partIds.map(String))).sort((a, b) => Number(a) - Number(b))
+);
+
+export const isSinglePartProject = (project) => {
+  if (!project || project.splitPending) return false;
+  const imagesPerPart = Number(project.imagesPerPart);
+  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
+  const effectiveRatios = normalizeRatiosFromProject(project);
+  return effectiveRatios.length === 1 && effectiveRatios[0] === 100 && Number(project.partSequence || 0) <= 1;
+};
+
+export const getProjectPartIds = (project) => {
+  const partCounts = project?.partCounts;
+  if (partCounts && typeof partCounts === 'object') {
+    const validKeys = Object.keys(partCounts)
+      .filter((key) => key && key !== 'null' && key !== 'undefined')
+      .sort((a, b) => Number(a) - Number(b));
+    if (validKeys.length > 0) return validKeys;
+  }
+
+  const imagesPerPart = Number(project?.imagesPerPart);
+  if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) {
+    const count = Math.max(1, Number(project?.partSequence || 1));
+    return Array.from({ length: count }, (_, idx) => String(idx + 1));
+  }
+
+  const effectiveRatios = normalizeRatiosFromProject(project);
+  return effectiveRatios.length <= 1
+    ? ['1']
+    : Array.from({ length: effectiveRatios.length }, (_, idx) => String(idx + 1));
+};
+
+export const getUserValidPartsByProject = (user, projects = []) => {
+  const projectMap = new Map(projects.map((project) => [normalizeProjectId(project), project]));
+  const permissionMap = new Map(
+    (Array.isArray(user?.projectPermissions) ? user.projectPermissions : [])
+      .map((entry) => [
+        normalizeProjectId(entry?.projectId),
+        Array.isArray(entry?.partIds) ? entry.partIds.map((partId) => String(partId ?? '').trim()).filter(Boolean) : []
+      ])
+      .filter(([id]) => Boolean(id))
+  );
+
+  const allowedIds = Array.from(new Set(
+    (Array.isArray(user?.allowedProjects) ? user.allowedProjects : [])
+      .map(normalizeProjectId)
+      .filter(Boolean)
+  ));
+
+  const result = {};
+  for (const projectId of allowedIds) {
+    const project = projectMap.get(projectId);
+    if (permissionMap.has(projectId)) {
+      const partIds = Array.from(new Set(permissionMap.get(projectId)));
+      if (partIds.length === 0) continue;
+      const partCounts = project?.partCounts;
+      const validPartIds = partCounts && typeof partCounts === 'object' && Object.keys(partCounts).length > 0
+        ? partIds.filter((partId) => Object.prototype.hasOwnProperty.call(partCounts, partId))
+        : partIds;
+      if (validPartIds.length > 0) {
+        result[projectId] = validPartIds.sort((a, b) => Number(a) - Number(b));
+      }
+      continue;
+    }
+    if (project && isSinglePartProject(project)) {
+      result[projectId] = ['1'];
+    }
+  }
+  return result;
+};
+
+export const getEffectiveUserProjectIds = (user, projects = []) => (
+  Object.keys(getUserValidPartsByProject(user, projects))
+);

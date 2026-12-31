@@ -1,4 +1,6 @@
 import { Loader2, Search, X } from 'lucide-react';
+import ProjectTaskBadges from '../../../components/ProjectTaskBadges';
+import { getProjectTaskTypes } from '../../../utils/projectTaskTypes';
 
 export default function ImageFilterBar({
   searchQuery,
@@ -21,6 +23,11 @@ export default function ImageFilterBar({
   onDeleteSelected,
   onDeleteAllByProject
 }) {
+  const selectedProject = filterCategory !== 'all'
+    ? projects.find((project) => String(project._id) === String(filterCategory)) || null
+    : null;
+  const allowedAnnotationTypes = selectedProject ? getProjectTaskTypes(selectedProject) : ['classification', 'segmentation'];
+
   return (
     <div className="bg-white border border-gray-200 rounded p-4 mb-4">
       <div className="flex flex-wrap gap-3 mb-3">
@@ -55,8 +62,12 @@ export default function ImageFilterBar({
           className="px-3 py-2 border border-gray-300 rounded outline-none text-sm bg-white"
         >
           <option value="all">Loại: Tất cả</option>
-          <option value="classification">Classification</option>
-          <option value="segmentation">Segmentation</option>
+          {(allowedAnnotationTypes.includes('classification') || filterAnnotationType === 'classification') && (
+            <option value="classification">Classification</option>
+          )}
+          {(allowedAnnotationTypes.includes('segmentation') || filterAnnotationType === 'segmentation') && (
+            <option value="segmentation">Segmentation</option>
+          )}
         </select>
 
         <select
@@ -118,6 +129,7 @@ export default function ImageFilterBar({
             <option key={p._id} value={p._id}>{p.name}</option>
           ))}
         </select>
+        {selectedProject && <ProjectTaskBadges project={selectedProject} />}
 
         <select
           aria-label="Lọc theo nhãn"

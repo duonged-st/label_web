@@ -231,7 +231,10 @@ function setupCommonMocks(t, { users, images, projects = PROJECTS }) {
   t.mock.method(Evaluation, 'aggregate', async () => []);
   t.mock.method(Segmentation, 'find', () => makeQuery(() => []));
   t.mock.method(Segmentation, 'aggregate', async () => []);
+  t.mock.method(Segmentation, 'distinct', async () => []);
   t.mock.method(FinalMask, 'find', () => makeQuery(() => []));
+  t.mock.method(FinalMask, 'distinct', async () => []);
+  t.mock.method(AnnotationJob, 'distinct', async () => []);
 
   return { bulkWriteMock, imageFindMock };
 }

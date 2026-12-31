@@ -16,6 +16,7 @@ const {
 const { resolveProjectImagePartIds } = require('../utils/imageParts');
 const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCache');
 const { resolveAnnotationState } = require('../utils/segmentationState');
+const { resolveTaskTypesForProjects } = require('../utils/projectTaskTypes');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
 const { coversImages, progressFor, transition, fail } = require('../utils/jobWorkflow');
 
@@ -73,7 +74,7 @@ router.get('/workspace', respond(async ({ user, query }) => {
   const admin = normalizeRole(user.role) === 'admin';
   const projectScope = admin ? {} : { _id: { $in: getAccessibleProjectIds(user) } };
   const rawProjects = await Project.find(projectScope)
-    .select('name description labels splitRatios splitPercent imagesPerPart partSequence +splitPending')
+    .select('name description labels taskTypes splitRatios splitPercent imagesPerPart partSequence +splitPending')
     .sort({ createdAt: -1 })
     .lean();
 
@@ -87,10 +88,16 @@ router.get('/workspace', respond(async ({ user, query }) => {
     accessibleProjects.push(project);
   }
 
+  const taskTypesMap = await resolveTaskTypesForProjects(accessibleProjects);
+
   if (query.view === 'names') {
     return {
       role: user.role,
-      projects: accessibleProjects.map(({ _id, name }) => ({ _id, name }))
+      projects: accessibleProjects.map(({ _id, name }) => ({
+        _id,
+        name,
+        taskTypes: taskTypesMap.get(normalizeId(_id)) || ['classification']
+      }))
     };
   }
 
@@ -134,6 +141,7 @@ router.get('/workspace', respond(async ({ user, query }) => {
     name: project.name,
     description: project.description,
     labels: project.labels,
+    taskTypes: taskTypesMap.get(normalizeId(project._id)) || ['classification'],
     total: 0,
     classification: 0,
     segmentation: 0

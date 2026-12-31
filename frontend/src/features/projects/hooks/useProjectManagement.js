@@ -14,8 +14,11 @@ export function useProjectManagement() {
   const [datasets, selectedProjectId, setSelectedProjectId, fetchProjects] = useSelectableList('/projects');
   const [users, selectedUserId, setSelectedUserId, fetchUsers] = useSelectableList('/users');
   const [newDatasetName, setNewDatasetName] = useState('');
+  const [newTaskTypes, setNewTaskTypes] = useState(['classification']);
+  const [taskTypeFilter, setTaskTypeFilter] = useState('all');
   const [newMinSegmentationRaters, setNewMinSegmentationRaters] = useState('1');
   const [isLoading, setIsLoading] = useState(false);
+  const [isSavingTaskTypes, setIsSavingTaskTypes] = useState(false);
   const [isSavingMinRaters, setIsSavingMinRaters] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState('');
@@ -96,8 +99,14 @@ export function useProjectManagement() {
     }
 
     const trimmedName = newDatasetName.trim();
-    const parsedMinRaters = Number(newMinSegmentationRaters);
-    if (!/^\s*\d+\s*$/.test(String(newMinSegmentationRaters)) || !Number.isInteger(parsedMinRaters) || parsedMinRaters < 1 || parsedMinRaters > 50) {
+    const resolvedTaskTypes = Array.isArray(newTaskTypes) && newTaskTypes.length > 0 ? newTaskTypes : [];
+    if (resolvedTaskTypes.length === 0) {
+      toast.warning('Vui lòng chọn ít nhất một loại bài toán cho dự án.');
+      return;
+    }
+    const includesSeg = resolvedTaskTypes.includes('segmentation');
+    const parsedMinRaters = includesSeg ? Number(newMinSegmentationRaters) : 1;
+    if (includesSeg && (!/^\s*\d+\s*$/.test(String(newMinSegmentationRaters)) || !Number.isInteger(parsedMinRaters) || parsedMinRaters < 1 || parsedMinRaters > 50)) {
       toast.warning('Số người gán Segmentation tối thiểu phải là số nguyên từ 1 đến 50.');
       return;
     }
@@ -110,11 +119,13 @@ export function useProjectManagement() {
           name: trimmedName,
           description: '',
           labels: [],
+          taskTypes: resolvedTaskTypes,
           splitRatios: [100],
           minSegmentationRaters: parsedMinRaters
         })
       });
       setNewDatasetName('');
+      setNewTaskTypes(['classification']);
       setNewMinSegmentationRaters('1');
       toast.update(toastId, { type: 'success', message: `Đã tạo dự án "${trimmedName}".` });
       fetchProjects();
@@ -266,6 +277,35 @@ export function useProjectManagement() {
     ));
   };
 
+  const handleSaveTaskTypes = async (projectId, nextTaskTypes) => {
+    if (!Array.isArray(nextTaskTypes) || nextTaskTypes.length === 0) {
+      toast.warning('Vui lòng chọn ít nhất một loại bài toán cho dự án.');
+      return;
+    }
+    setIsSavingTaskTypes(true);
+    const toastId = toast.loading('Đang cập nhật loại bài toán dự án...');
+    try {
+      await requestJson(`/projects/${projectId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ taskTypes: nextTaskTypes })
+      });
+      toast.update(toastId, {
+        type: 'success',
+        message: 'Đã cập nhật loại bài toán dự án.'
+      });
+      await fetchProjects();
+    } catch (error) {
+      if (error.status) {
+        toast.update(toastId, { type: 'error', message: error.message || 'Không thể cập nhật loại bài toán dự án.' });
+      } else {
+        console.error('Lỗi cập nhật taskTypes:', error);
+        toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến server!' });
+      }
+    } finally {
+      setIsSavingTaskTypes(false);
+    }
+  };
+
   const handleSaveMinRaters = async (projectId, value) => {
     const parsed = Number(value);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
@@ -348,9 +388,14 @@ export function useProjectManagement() {
     selectedUser,
     newDatasetName,
     setNewDatasetName,
+    newTaskTypes,
+    setNewTaskTypes,
+    taskTypeFilter,
+    setTaskTypeFilter,
     newMinSegmentationRaters,
     setNewMinSegmentationRaters,
     isLoading,
+    isSavingTaskTypes,
     isSavingMinRaters,
     editingId,
     editName,
@@ -380,6 +425,7 @@ export function useProjectManagement() {
     handleChangeRatio,
     handleChangeImageCountMode,
     handleSaveSplit,
+    handleSaveTaskTypes,
     handleSaveMinRaters,
     handleTogglePart,
     handleSaveAccess

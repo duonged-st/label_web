@@ -1,11 +1,10 @@
 /**
  * Tiện ích tùy chọn để backfill metadata cho Segmentation cũ (KHÔNG tự động chạy).
- *   node scripts/backfill-segmentation-metadata.js           (--dry-run mặc định, không sửa DB)
- *   node scripts/backfill-segmentation-metadata.js --apply   (cập nhật annotationState, maskClassIds, maskPixelCount, metadataVersion: 2)
+ *   node --env-file=.env scripts/backfill-segmentation-metadata.js           (--dry-run mặc định, không sửa DB)
+ *   node --env-file=.env scripts/backfill-segmentation-metadata.js --apply   (cập nhật annotationState, maskClassIds, maskPixelCount, metadataVersion: 2)
  */
 'use strict';
 
-require('dotenv').config();
 const mongoose = require('mongoose');
 const Segmentation = require('../models/Segmentation');
 const { ANNOTATION_STATES, SEGMENTATION_METADATA_VERSION } = require('../utils/segmentationState');

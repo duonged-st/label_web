@@ -187,7 +187,7 @@ _minio_lock = threading.Lock()
 minio_client = None
 
 
-def get_minio_client(reconnect: bool = True):
+def get_minio_client():
     global minio_client
     if Minio is None or not MINIO_ACCESS_KEY or not MINIO_SECRET_KEY:
         return None

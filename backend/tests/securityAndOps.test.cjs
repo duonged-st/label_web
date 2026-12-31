@@ -91,9 +91,14 @@ test('Login rate limiter ignores successful logins and throttles repeated failur
   t.mock.method(User, 'findOne', async ({ username }) =>
     username === 'alice' ? { _id: 'alice', username: 'alice', role: 'user', password: passwordHash } : null
   );
-  t.mock.method(fs.promises, 'mkdir', async () => {});
-  t.mock.method(fs.promises, 'stat', async () => null);
-  t.mock.method(fs.promises, 'appendFile', async () => {});
+  const appendSpy = t.mock.method(fs.promises, 'appendFile', async () => {});
+  const authLines = [];
+  const origLog = console.log;
+  t.mock.method(console, 'log', (...args) => {
+    const line = args.join(' ');
+    if (line.startsWith('[AUTH]')) authLines.push(line);
+    else origLog(...args);
+  });
 
   const authRouter = createAuthRouter({
     loginLimiter: createLoginRateLimiter({ limit: 3, windowMs: 60_000 }),
@@ -127,6 +132,9 @@ test('Login rate limiter ignores successful logins and throttles repeated failur
   });
   assert.equal(throttledRes.status, 429);
   assert.ok(throttledRes.headers.get('ratelimit'));
+  assert.equal(appendSpy.mock.callCount(), 0);
+  assert.ok(authLines.some((l) => l.includes('[AUTH][LOGIN_SUCCESS]') && l.includes('user=alice')));
+  assert.ok(authLines.some((l) => l.includes('[AUTH][LOGIN_FAILED]') && l.includes('reason=invalid_credentials')));
 });
 
 test('Register rate limiter throttles excessive registration attempts with 429', async (t) => {
@@ -313,4 +321,117 @@ test('Health returns 200 degraded when AI Service is down and 503 when MongoDB/M
   const healthDown = await fetch(`${unhealthyOrigin}/api/health`);
   assert.equal(healthDown.status, 503);
   assert.equal((await healthDown.json()).status, 'unhealthy');
+});
+
+test('backfill-segmentation-metadata script loads without dotenv dependency', () => {
+  assert.doesNotThrow(() => {
+    require('../scripts/backfill-segmentation-metadata.js');
+  });
+});
+
+test('Evaluation and Image schemas declare expected query indexes', () => {
+  const evalIndexes = Evaluation.schema.indexes();
+  assert.ok(evalIndexes.some(([k, o]) => k.imageId === 1 && k.userId === 1 && o?.unique === true));
+  assert.ok(evalIndexes.some(([k]) => k.projectId === 1 && k.userId === 1));
+  assert.ok(evalIndexes.some(([k]) => k.userId === 1 && Object.keys(k).length === 1));
+
+  const imgIndexes = Image.schema.indexes();
+  assert.ok(imgIndexes.some(([k]) => k.partId === 1 && k.projectId === 1));
+  assert.ok(imgIndexes.some(([k]) => k.projectId === 1 && k.partId === 1 && k.uploadDate === -1 && k._id === -1));
+});
+
+test('deleteProject removes AnnotationJob records only when all images delete cleanly', async (t) => {
+  const projectService = require('../services/project/projectService');
+  const projectRepository = require('../services/project/projectRepository');
+
+  const events = [];
+  t.mock.method(projectRepository, 'findProjectById', async (id) => ({ _id: id, name: 'Demo' }));
+  t.mock.method(projectRepository, 'deleteProjectJobs', async (id) => {
+    events.push(['jobs', id]);
+    return { deletedCount: 2 };
+  });
+  t.mock.method(projectRepository, 'removeProjectFromUsers', async (id) => {
+    events.push(['users', id]);
+  });
+  t.mock.method(projectRepository, 'deleteProjectById', async (id) => {
+    events.push(['project', id]);
+  });
+  const makeCursor = (items) => ({
+    select: () => ({ lean: () => ({ cursor: async function* () { for (const item of items) yield item; } }) })
+  });
+  t.mock.method(Image, 'find', () => makeCursor([{ _id: 'img1', projectId: '507f1f77bcf86cd799439051', filename: 'a.png', storageKey: 'a.png', path: '/api/images/img1/file' }]));
+  const updateMock = t.mock.method(Image, 'updateOne', async () => ({ matchedCount: 1 }));
+  t.mock.method(minioClient, 'removeObject', async () => { throw new Error('storage down'); });
+  t.mock.method(minioClient, 'statObject', async () => ({ size: 10 }));
+  t.mock.method(FinalMask, 'find', () => ({ select: () => ({ lean: async () => [] }) }));
+  t.mock.method(FinalMask, 'deleteMany', async () => ({ deletedCount: 0 }));
+  t.mock.method(Evaluation, 'deleteMany', async () => ({ deletedCount: 0 }));
+  t.mock.method(Segmentation, 'deleteMany', async () => ({ deletedCount: 0 }));
+  t.mock.method(Image, 'deleteOne', async () => ({ deletedCount: 1 }));
+
+  // Failure path: failedCount > 0 must NOT delete jobs, users, or project
+  const failedResult = await projectService.deleteProject('507f1f77bcf86cd799439051');
+  assert.equal(failedResult.failedCount, 1);
+  assert.deepEqual(events, []);
+
+  // Success path: deletes jobs before users and project
+  minioClient.removeObject.mock.mockImplementation(async () => {});
+  updateMock.mock.mockImplementation(async () => ({ matchedCount: 1 }));
+  const okResult = await projectService.deleteProject('507f1f77bcf86cd799439051');
+  assert.equal(okResult.deletedCount, 1);
+  assert.equal(okResult.failedCount, 0);
+  assert.deepEqual(events.map(([step]) => step), ['jobs', 'users', 'project']);
+});
+
+test('Shared httpError helper preserves status, message, extra fields, and reversed wrapper order', () => {
+  const { createHttpError, throwHttpError } = require('../utils/httpError');
+  const segAccess = require('../services/segmentation/access');
+  const jobWorkflow = require('../utils/jobWorkflow');
+  const projectValidation = require('../services/project/projectValidation');
+
+  const err = createHttpError(409, 'Conflict', { body: { loaded: false } });
+  assert.equal(err instanceof Error, true);
+  assert.equal(err.status, 409);
+  assert.equal(err.message, 'Conflict');
+  assert.deepEqual(err.body, { loaded: false });
+
+  assert.throws(() => throwHttpError(403, 'Denied', { code: 'E_DENY' }), (e) => e.status === 403 && e.code === 'E_DENY');
+  assert.throws(() => segAccess.fail(401, 'Auth'), (e) => e.status === 401 && e.message === 'Auth');
+  assert.throws(() => jobWorkflow.fail(404, 'Missing'), (e) => e.status === 404 && e.message === 'Missing');
+  assert.equal(projectValidation.createHttpError, createHttpError);
+});
+
+test('Shared MinIO helpers normalize not-found errors and safe removal options', async (t) => {
+  const { isMinioNotFoundError, removeMinioObjectSafe } = require('../config/minio');
+
+  assert.equal(isMinioNotFoundError({ code: 'NotFound' }), true);
+  assert.equal(isMinioNotFoundError({ code: 'NoSuchKey' }), true);
+  assert.equal(isMinioNotFoundError({ statusCode: 404 }), true);
+  assert.equal(isMinioNotFoundError({ code: 'AccessDenied', statusCode: 403 }), false);
+  assert.equal(isMinioNotFoundError(null), false);
+
+  const removeMock = t.mock.method(minioClient, 'removeObject', async () => {
+    const err = new Error('missing');
+    err.code = 'NoSuchKey';
+    throw err;
+  });
+
+  // Empty key is a no-op
+  await removeMinioObjectSafe('bucket', '');
+  assert.equal(removeMock.mock.callCount(), 0);
+
+  // NotFound/NoSuchKey is silently ignored even with throwOnError: true
+  await assert.doesNotReject(() => removeMinioObjectSafe('bucket', 'missing.png', { throwOnError: true }));
+
+  // Non-404 throws when throwOnError: true and invokes onError otherwise
+  removeMock.mock.mockImplementation(async () => {
+    const err = new Error('network down');
+    err.code = 'ECONNRESET';
+    throw err;
+  });
+  await assert.rejects(() => removeMinioObjectSafe('bucket', 'a.png', { throwOnError: true }), /network down/);
+
+  let seenErr = null;
+  await removeMinioObjectSafe('bucket', 'a.png', { onError: (e) => { seenErr = e; } });
+  assert.equal(seenErr?.code, 'ECONNRESET');
 });

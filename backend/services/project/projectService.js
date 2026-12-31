@@ -15,7 +15,10 @@ const {
 const { deleteProjectImagesInBatches } = require('../../utils/imageDeletion');
 const { withProjectWriteLock } = require('../../utils/projectWriteLock');
 const { buildClassCatalog } = require('../../utils/segmentationValidation');
+const { resolveTaskTypesForProjects } = require('../../utils/projectTaskTypes');
 const {
+  DEFAULT_NEW_PROJECT_TASK_TYPES,
+  validateTaskTypes,
   createHttpError,
   validateLabels,
   planLabelUpdate,
@@ -30,8 +33,11 @@ const {
 } = require('./projectValidation');
 const projectRepository = require('./projectRepository');
 
-async function createProject({ name, description, labels, splitRatios, splitPercent, aiModelId, minSegmentationRaters }) {
+async function createProject({ name, description, labels, taskTypes, splitRatios, splitPercent, aiModelId, minSegmentationRaters }) {
   const projectLabels = labels === undefined ? [] : validateLabels(labels);
+  const resolvedTaskTypes = taskTypes === undefined
+    ? [...DEFAULT_NEW_PROJECT_TASK_TYPES]
+    : validateTaskTypes(taskTypes);
   const resolvedMinSegmentationRaters = minSegmentationRaters === undefined
     ? 1
     : validateMinSegmentationRaters(minSegmentationRaters);
@@ -56,6 +62,7 @@ async function createProject({ name, description, labels, splitRatios, splitPerc
     name,
     description,
     labels: projectLabels,
+    taskTypes: resolvedTaskTypes,
     aiModelId: aiModelId || null,
     splitPercent: finalSplitPercent,
     splitRatios: finalSplitRatios,
@@ -70,6 +77,7 @@ async function listProjects(user) {
     : { _id: { $in: getAccessibleProjectIds(user) } };
 
   const projects = await projectRepository.listProjectsByQuery(query, role === 'admin' ? null : '+splitPending');
+  const taskTypesMap = await resolveTaskTypesForProjects(projects);
   if (role === 'admin') {
     const projectIds = projects.map((project) => project._id);
     const partCounts = projectIds.length > 0
@@ -107,9 +115,11 @@ async function listProjects(user) {
     }
 
     return projects.map((project) => {
-      const counts = countsByProject.get(normalizeId(project._id)) || {};
+      const pid = normalizeId(project._id);
+      const counts = countsByProject.get(pid) || {};
       return {
         ...project.toObject(),
+        taskTypes: taskTypesMap.get(pid) || ['classification'],
         minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters),
         imageCount: Object.values(counts).reduce((total, count) => total + count, 0),
         partCounts: counts
@@ -124,6 +134,7 @@ async function listProjects(user) {
       delete plain.splitPending;
       return {
         ...plain,
+        taskTypes: taskTypesMap.get(normalizeId(project._id)) || ['classification'],
         minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters)
       };
     });
@@ -166,6 +177,10 @@ async function updateProject(projectId, body) {
 
   if (nextBody.minSegmentationRaters !== undefined) {
     nextBody.minSegmentationRaters = validateMinSegmentationRaters(nextBody.minSegmentationRaters);
+  }
+
+  if (nextBody.taskTypes !== undefined) {
+    nextBody.taskTypes = validateTaskTypes(nextBody.taskTypes);
   }
 
   if (nextBody.aiModelId !== undefined && nextBody.aiModelId) {
@@ -417,6 +432,7 @@ async function deleteProject(projectId) {
     const imageResult = await deleteProjectImagesInBatches(projectId);
     if (imageResult.failedCount > 0) return imageResult;
 
+    await projectRepository.deleteProjectJobs(projectId);
     await projectRepository.removeProjectFromUsers(projectId);
     await projectRepository.deleteProjectById(projectId);
     return imageResult;

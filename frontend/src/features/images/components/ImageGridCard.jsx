@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import AuthImage from '../../../components/AuthImage';
 import { PERSONAL_SEG_LABELS, REVIEW_BADGE_MAP, formatUploadDate } from '../utils/imageStatus';
 
-function renderThumbnailBadges(image, filterAnnotationType, isAdmin) {
+function renderThumbnailBadges(image, filterAnnotationType, isAdmin, { hasCls, hasSeg, hasExistingSegData }) {
   if (image.deletionPending) {
     return (
       <div className="absolute top-2 right-2 px-2 py-1 rounded text-xs font-medium bg-gray-700 text-white shadow-sm">
@@ -37,7 +37,9 @@ function renderThumbnailBadges(image, filterAnnotationType, isAdmin) {
     );
   }
 
-  // Mode 'all': show compact Cls & Seg badges
+  // Mode 'all': show compact Cls & Seg badges based on project taskTypes (or existing data)
+  const showClsBadge = hasCls;
+  const showSegBadge = hasSeg || hasExistingSegData;
   const segCompactText = segReview !== 'unlabeled'
     ? segBadge.label
     : segPersonal === 'negative'
@@ -55,20 +57,25 @@ function renderThumbnailBadges(image, filterAnnotationType, isAdmin) {
 
   return (
     <div className="absolute top-2 right-2 flex flex-col items-end gap-1">
-      <span className={`px-1.5 py-0.5 rounded text-[11px] font-medium shadow-sm ${
-        clsLabeled ? 'bg-green-600 text-white' : 'bg-orange-500 text-white'
-      }`}>
-        Cls: {clsLabeled ? 'Đã gán' : 'Chưa gán'}
-      </span>
-      <span className={`px-1.5 py-0.5 rounded text-[11px] font-medium shadow-sm ${segCompactCls}`}>
-        Seg: {segCompactText}
-      </span>
+      {showClsBadge && (
+        <span className={`px-1.5 py-0.5 rounded text-[11px] font-medium shadow-sm ${
+          clsLabeled ? 'bg-green-600 text-white' : 'bg-orange-500 text-white'
+        }`}>
+          Cls: {clsLabeled ? 'Đã gán' : 'Chưa gán'}
+        </span>
+      )}
+      {showSegBadge && (
+        <span className={`px-1.5 py-0.5 rounded text-[11px] font-medium shadow-sm ${segCompactCls}`}>
+          Seg: {segCompactText}
+        </span>
+      )}
     </div>
   );
 }
 
 export default function ImageGridCard({
   image,
+  projectTaskTypes = ['classification', 'segmentation'],
   filterAnnotationType,
   isAdmin,
   currentRole,
@@ -80,10 +87,17 @@ export default function ImageGridCard({
   const segLabels = image.segmentation?.labels || [];
   const segPersonal = image.segmentation?.personalStatus || 'unannotated';
   const segReview = image.segmentation?.reviewStatus || 'unlabeled';
-  const showSegMeta = filterAnnotationType !== 'classification' && !image.deletionPending;
+  const hasCls = projectTaskTypes.includes('classification');
+  const hasSeg = projectTaskTypes.includes('segmentation');
+  const hasExistingSegData = segReview !== 'unlabeled' || segPersonal !== 'unannotated' || segLabels.length > 0 || hasDraft;
+  const showSegMeta = filterAnnotationType !== 'classification' && !image.deletionPending && (hasSeg || hasExistingSegData);
   const project = image.projectId?._id || image.projectId;
   const target = '/labeling?' + new URLSearchParams({ project, image: image._id });
-  const segFirst = filterAnnotationType === 'segmentation' || (filterAnnotationType === 'all' && hasDraft);
+  const defaultMode = !hasSeg && hasCls
+    ? 'classification'
+    : !hasCls && hasSeg
+      ? 'segmentation'
+      : (filterAnnotationType === 'segmentation' || (filterAnnotationType === 'all' && hasDraft) ? 'segmentation' : 'classification');
 
   return (
     <div
@@ -100,12 +114,12 @@ export default function ImageGridCard({
           <AuthImage imageId={image._id} variant="grid" alt={image.filename} lazy className="w-full h-full object-cover" />
         )}
 
-        {renderThumbnailBadges(image, filterAnnotationType, isAdmin)}
+        {renderThumbnailBadges(image, filterAnnotationType, isAdmin, { hasCls, hasSeg, hasExistingSegData })}
         {!image.deletionPending && (
           <Link
             className="absolute inset-0 focus-visible:ring-2 ring-blue-500"
             aria-label={`Gán nhãn ${image.filename}`}
-            to={target + (segFirst ? '&mode=segmentation' : '&mode=classification')}
+            to={target + `&mode=${defaultMode}`}
           />
         )}
 
@@ -131,9 +145,11 @@ export default function ImageGridCard({
 
         {!image.deletionPending && (
           <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-blue-700">
-            <Link className="hover:underline" to={target + '&mode=classification'}>Gán theo lớp</Link>
-            <Link className="hover:underline" to={target + '&mode=segmentation'}>Gán theo vùng</Link>
-            {['admin', 'reviewer'].includes(currentRole) && (
+            {hasCls && <Link className="hover:underline" to={target + '&mode=classification'}>Gán theo lớp</Link>}
+            {(hasSeg || hasExistingSegData) && (
+              <Link className="hover:underline" to={target + '&mode=segmentation'}>Gán theo vùng</Link>
+            )}
+            {(hasSeg || hasExistingSegData) && ['admin', 'reviewer'].includes(currentRole) && (
               <Link className="hover:underline" to={`/segmentation-review?project=${project}&image=${image._id}`}>Duyệt</Link>
             )}
           </div>

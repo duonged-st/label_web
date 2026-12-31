@@ -5,7 +5,9 @@ import CreateProjectCard from '../features/projects/components/CreateProjectCard
 import ProjectListPanel from '../features/projects/components/ProjectListPanel';
 import ProjectSplitConfigPanel from '../features/projects/components/ProjectSplitConfigPanel';
 import ProjectSegmentationConfigPanel from '../features/projects/components/ProjectSegmentationConfigPanel';
+import ProjectTaskTypesPanel from '../features/projects/components/ProjectTaskTypesPanel';
 import ProjectAccessPanel from '../features/projects/components/ProjectAccessPanel';
+import { hasTaskType } from '../utils/projectTaskTypes';
 
 export default function ProjectManagement() {
   const state = useProjectManagement();
@@ -30,6 +32,8 @@ export default function ProjectManagement() {
         <CreateProjectCard
           newDatasetName={state.newDatasetName}
           onChangeName={state.setNewDatasetName}
+          newTaskTypes={state.newTaskTypes}
+          onChangeTaskTypes={state.setNewTaskTypes}
           newMinSegmentationRaters={state.newMinSegmentationRaters}
           onChangeMinSegmentationRaters={state.setNewMinSegmentationRaters}
           onAddDataset={state.handleAddDataset}
@@ -39,6 +43,8 @@ export default function ProjectManagement() {
         <div className="grid grid-cols-1 xl:grid-cols-[1.1fr_1fr] gap-6">
           <ProjectListPanel
             datasets={state.datasets}
+            taskTypeFilter={state.taskTypeFilter}
+            onChangeTaskTypeFilter={state.setTaskTypeFilter}
             selectedProjectId={state.selectedProjectId}
             editingId={state.editingId}
             editName={state.editName}
@@ -73,12 +79,21 @@ export default function ProjectManagement() {
               onSaveSplit={state.handleSaveSplit}
             />
 
-            <ProjectSegmentationConfigPanel
-              key={`${state.selectedProject?._id || 'none'}:${state.selectedProject?.minSegmentationRaters ?? 1}`}
+            <ProjectTaskTypesPanel
+              key={`task-types:${state.selectedProject?._id || 'none'}:${(state.selectedProject?.taskTypes || []).join(',')}`}
               selectedProject={state.selectedProject}
-              isSaving={state.isSavingMinRaters}
-              onSaveMinRaters={state.handleSaveMinRaters}
+              isSaving={state.isSavingTaskTypes}
+              onSaveTaskTypes={state.handleSaveTaskTypes}
             />
+
+            {state.selectedProject && hasTaskType(state.selectedProject, 'segmentation') && (
+              <ProjectSegmentationConfigPanel
+                key={`${state.selectedProject._id}:${state.selectedProject.minSegmentationRaters ?? 1}`}
+                selectedProject={state.selectedProject}
+                isSaving={state.isSavingMinRaters}
+                onSaveMinRaters={state.handleSaveMinRaters}
+              />
+            )}
 
             <ProjectAccessPanel
               selectedProject={state.selectedProject}

@@ -98,7 +98,6 @@ export const roiToMask = (region) => {
   };
 };
 export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-export const pathFor = (points) => points.map((point, index) => `${index ? 'L' : 'M'} ${point.x} ${point.y}`).join(' ') + (points.length === 1 ? ' l 0 0.001' : '');
 export const viewportToImage = (point, view) => ({ x: (point.x - view.x) / view.scale, y: (point.y - view.y) / view.scale });
 export const zoomAt = (view, scale, anchor) => {
   const point = viewportToImage(anchor, view);

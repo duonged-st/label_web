@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { requestJson, useSelectableList } from '../utils/api';
 import Navigation from '../components/Navigation';
+import ProjectTaskBadges from '../components/ProjectTaskBadges';
 import { Plus, Trash2, Edit2, Check, X, Loader2 } from 'lucide-react';
 import { toast } from '../utils/toast';
 export default function LabelManagement() {
@@ -98,10 +99,11 @@ export default function LabelManagement() {
                         : 'hover:bg-gray-100 border-l-4 border-transparent text-gray-700'
                     }`}
                   >
-                    <div className="text-left">
-                      <div className="font-medium text-sm">{dataset.name}</div>
-                      <div className="text-xs text-gray-500 mt-0.5">
-                        {dataset.labels ? dataset.labels.length : 0} nhãn
+                    <div className="text-left min-w-0 flex-1">
+                      <div className="font-medium text-sm truncate">{dataset.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-500 mt-0.5">
+                        <span>{dataset.labels ? dataset.labels.length : 0} nhãn</span>
+                        <ProjectTaskBadges project={dataset} compact />
                       </div>
                     </div>
                   </button>
@@ -113,8 +115,9 @@ export default function LabelManagement() {
           <div className="md:col-span-2 bg-white border border-gray-200 rounded p-4">
             {selectedDataset ? (
               <>
-                <h2 className="font-bold mb-4 text-gray-800">
-                  Bộ nhãn của dự án: <span className="text-blue-600">{selectedDataset.name}</span>
+                <h2 className="font-bold mb-4 text-gray-800 flex flex-wrap items-center gap-2">
+                  <span>Bộ nhãn của dự án: <span className="text-blue-600">{selectedDataset.name}</span></span>
+                  <ProjectTaskBadges project={selectedDataset} />
                 </h2>
 
                 {/* Form thêm nhãn */}

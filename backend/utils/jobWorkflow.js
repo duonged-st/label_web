@@ -1,10 +1,7 @@
 const { createHash } = require('node:crypto');
 const { resolveAnnotationState } = require('./segmentationState');
 const { normalizeId, getEffectiveProjectAccess } = require('./projectAccess');
-
-function allowedPartIds(user, projectOrId) {
-  return getEffectiveProjectAccess(user, projectOrId).partIds;
-}
+const { throwHttpError: fail } = require('./httpError');
 
 function coversImages(user, projectOrId, images) {
   if (!user || !Array.isArray(images) || !images.length) return false;
@@ -34,8 +31,6 @@ function progressFor(job, images, records) {
   return { rows, completed, hash, stale: Boolean(job.submittedHash && job.submittedHash !== hash) };
 }
 
-const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
-
 function transition(job, actor, action, note, progress) {
   const owner = String(job.assigneeId) === String(actor.userId);
   const manager = actor.role === 'admin';
@@ -57,4 +52,4 @@ function transition(job, actor, action, note, progress) {
   fail(403, 'Bạn không có quyền thực hiện thao tác này.');
 }
 
-module.exports = { coversImages, allowedPartIds, progressFor, transition, fail };
+module.exports = { coversImages, progressFor, transition, fail };
