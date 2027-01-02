@@ -160,6 +160,11 @@ async function passwordPage(page) {
         { _id: 'r2', username: 'reviewerQA', role: 'reviewer' }
       ] });
     }
+    if (path.endsWith('/lock') || path.endsWith('/revoke-sessions')) {
+      const locked = req.postDataJSON()?.locked ?? false;
+      changes.push([path, req.method(), locked]);
+      return route.fulfill({ json: { locked, message: 'OK' } });
+    }
     if (path.endsWith('/password')) {
       changes.push([path, req.method(), req.postDataJSON()]);
       if (req.postDataJSON().currentPassword !== 'test-admin-password') {
@@ -601,4 +606,30 @@ test('ProjectManagement supports even-parts 1,000/7 split, separates actual vs p
   await page.getByText('Interrupted Study').click();
   await expect(page.getByText('Dự án đang chờ khôi phục chia phần')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Lưu quyền user' })).toBeDisabled();
+});
+
+test('Admin can cancel, revoke and lock/unlock another account only', async ({ page }) => {
+  const changes = await passwordPage(page);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const click = async (name, cancel = false) => {
+    page.once('dialog', dialog => cancel ? dialog.dismiss() : dialog.accept());
+    await button(name).click();
+  };
+  await expect(button('Khóa reviewerQA')).toBeVisible();
+  await expect(button('Khóa admin')).toHaveCount(0);
+  await expect(button('Thu hồi phiên của admin')).toHaveCount(0);
+  await click('Khóa reviewerQA', true);
+  expect(changes).toHaveLength(0);
+  await click('Thu hồi phiên của reviewerQA');
+  await expect.poll(() => changes.length).toBe(1);
+  await click('Khóa reviewerQA');
+  await expect(page.getByText('Đã khóa', { exact: true })).toBeVisible();
+  await expect(button('Thu hồi phiên của reviewerQA')).toBeDisabled();
+  await click('Mở khóa reviewerQA');
+  await expect(button('Khóa reviewerQA')).toBeVisible();
+  expect(changes).toEqual([
+    ['/api/users/r2/revoke-sessions', 'POST', false],
+    ['/api/users/r2/lock', 'PATCH', true],
+    ['/api/users/r2/lock', 'PATCH', false]
+  ]);
 });

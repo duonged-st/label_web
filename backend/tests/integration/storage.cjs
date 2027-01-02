@@ -590,3 +590,59 @@ test('splitPending blocks explicit-permission User/Reviewer while Admin recovers
   const afterOld = await Image.find({ _id: { $in: beforeUpload.map(d => d._id) } }).select('_id partId').sort('_id').lean();
   assert.deepEqual(afterOld, beforeUpload);
 });
+
+test('Session logout, forced logout and reversible lock preserve both annotation types', async () => {
+  const { owner, projectId, imageId } = await fixture();
+  await vote(owner, projectId, imageId, 'A');
+  await api(owner, 'PUT', '/segmentation/images/' + imageId, annotation(0));
+  const history = () => Promise.all([Evaluation, Segmentation].map(model => model.find({ imageId }).lean()));
+  const before = await history();
+  assert.deepEqual(before.map(rows => rows.length), [1, 1]);
+  const password = randomUUID();
+  const { username } = await User.findByIdAndUpdate(owner.id, { password: await require('bcryptjs').hash(password, 4) });
+  const login = status => api(admin, 'POST', '/login', { username, password }, status);
+  const profile = (session, status) => api(session, 'GET', '/users/me/shuffle-seed', undefined, status);
+  const path = '/users/' + owner.id;
+  const first = await login(), second = await login();
+  assert.notEqual(first.token, second.token);
+  await api(first, 'POST', '/auth-activity', { event: 'BROWSER_CLOSE' }, 204);
+  await profile(first);
+  await api(first, 'POST', '/auth-activity', { event: 'LOGOUT_CLICK' }, 204);
+  await profile(first, 401);
+  await profile(second);
+  const users = await api(admin, 'GET', '/users');
+  assert.ok(users.every(u => !('password' in u || 'passwordVersion' in u || 'revokedSessions' in u)));
+  await api(second, 'PATCH', path + '/lock', { locked: true }, 403);
+  await api(admin, 'POST', path + '/revoke-sessions');
+  await profile(second, 401);
+  await profile(owner, 401);
+  const third = await login();
+  await api(admin, 'PATCH', path + '/lock', { locked: 'false' }, 400);
+  await api(admin, 'PATCH', path + '/lock', { locked: true });
+  await login(400);
+  await profile(third, 401);
+  await api(admin, 'PATCH', path + '/lock', { locked: false });
+  await profile(third, 401);
+  await profile(await login());
+  await api(admin, 'DELETE', path);
+  assert.equal((await User.findById(owner.id)).locked, true);
+  assert.deepEqual(await history(), before);
+});
+
+test('Admins cannot disable themselves or simultaneously disable each other', async () => {
+  for (const lock of [true, false]) {
+    const a = await actor('admin'), b = await actor('admin');
+    const path = id => '/users/' + id.toUpperCase() + (lock ? '/lock' : '');
+    const method = lock ? 'PATCH' : 'PUT';
+    const body = lock ? { locked: true } : { role: 'user', allowedProjects: [] };
+    await api(a, method, path(a.id), body, 409);
+    const change = (from, to) => fetch(origin + path(to.id), {
+      method, headers: { Authorization: 'Bearer ' + from.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(r => r.status);
+    const statuses = (await Promise.all([change(a,b), change(b,a)])).sort();
+    assert.equal(statuses[0], 200);
+    assert.ok([401,403].includes(statuses[1]));
+    assert.equal(await User.countDocuments({ _id: { $in: [a.id,b.id] }, role: 'admin', locked: false }), 1);
+  }
+});

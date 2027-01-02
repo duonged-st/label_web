@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Navigation from '../components/Navigation';
 import ChangePasswordDialog from '../components/ChangePasswordDialog';
-import { KeyRound, Plus, Trash2, X, Check, Loader2, Shield } from 'lucide-react';
+import { KeyRound, Plus, Lock, Unlock, LogOut, X, Check, Loader2, Shield } from 'lucide-react';
 import { toast } from '../utils/toast';
 import { requestJson } from '../utils/api';
 import {
@@ -33,7 +33,10 @@ export default function UserManagement() {
   const [confirmAllPartsByProject, setConfirmAllPartsByProject] = useState({});
   const [partSelectionError, setPartSelectionError] = useState('');
   const [passwordUser, setPasswordUser] = useState(null);
-  const [deletingUserId, setDeletingUserId] = useState(null);
+  const [currentName] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('user'))?.username; }
+    catch { return null; }
+  });
 
   useEffect(() => {
     fetchData();
@@ -53,7 +56,6 @@ export default function UserManagement() {
     } catch (error) {
       console.error('Lỗi lấy dữ liệu:', error);
     } finally {
-      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
@@ -255,31 +257,24 @@ export default function UserManagement() {
         toast.update(toastId, { type: 'error', message: 'Có lỗi xảy ra!' });
       }
     } finally {
-      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
 
-  const handleDeleteUser = async (userId) => {
-    if (!window.confirm('Bạn có chắc chắn muốn xóa người dùng này khỏi hệ thống? Hành động này không thể hoàn tác!')) return;
-    setDeletingUserId(userId);
-    const toastId = toast.loading('Đang xóa người dùng...');
-
+  const changeAccess = async (user, revoke = false) => {
+    const action = revoke ? 'Đăng xuất khỏi mọi thiết bị' : user.locked ? 'Mở khóa' : 'Khóa';
+    const detail = revoke ? 'Người dùng có thể đăng nhập lại.' : user.locked
+      ? 'Người dùng cần đăng nhập lại.' : 'Mọi phiên sẽ hết hiệu lực. Lịch sử gán nhãn vẫn được giữ.';
+    if (!window.confirm(action + ' tài khoản ' + user.username + '? ' + detail)) return;
     setIsLoading(true);
-
     try {
-      await requestJson(`/users/${userId}`, { method: 'DELETE' });
-      toast.update(toastId, { type: 'success', message: 'Đã xóa người dùng thành công!' });
-      fetchData();
+      const result = await requestJson('/users/' + user._id + (revoke ? '/revoke-sessions' : '/lock'),
+        revoke ? { method: 'POST' } : { method: 'PATCH', body: JSON.stringify({ locked: !user.locked }) });
+      setUsers(rows => rows.map(row => row._id === user._id ? { ...row, locked: result.locked } : row));
+      toast.success(result.message);
     } catch (error) {
-      if (error.status) {
-        toast.update(toastId, { type: 'error', message: `Lỗi: ${error.serverMessage || error.message}` });
-      } else {
-        console.error('Lỗi xóa user:', error);
-        toast.update(toastId, { type: 'error', message: 'Không thể kết nối đến máy chủ!' });
-      }
+      toast.error(error.message);
     } finally {
-      setDeletingUserId(null);
       setIsLoading(false);
     }
   };
@@ -327,6 +322,7 @@ export default function UserManagement() {
                 <tr key={user._id} className="border-b border-gray-100 hover:bg-gray-50 transition-colors">
                   <td className="px-4 py-3">
                     <div className="font-medium text-gray-800">{user.username}</div>
+                    {user.locked && <span className="text-xs font-medium text-red-600">Đã khóa</span>}
                     <div className="text-sm text-gray-500">{user.email || 'Không có email'}</div>
                   </td>
                   <td className="px-4 py-3">
@@ -372,14 +368,24 @@ export default function UserManagement() {
                       >
                         <KeyRound size={15} /> Đổi mật khẩu
                       </button>
-                      <button
-                        onClick={() => handleDeleteUser(user._id)}
-                        disabled={deletingUserId === user._id}
-                        className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                        title="Xóa người dùng"
-                      >
-                        {deletingUserId === user._id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                      </button>
+                      {user.username !== currentName && (
+                        <>
+                          <button type="button" disabled={isLoading}
+                            onClick={() => changeAccess(user)}
+                            aria-label={(user.locked ? 'Mở khóa ' : 'Khóa ') + user.username}
+                            title={user.locked ? 'Mở khóa tài khoản' : 'Khóa tài khoản'}
+                            className="p-1.5 rounded hover:bg-gray-100 disabled:opacity-50">
+                            {user.locked ? <Unlock size={16} /> : <Lock size={16} />}
+                          </button>
+                          <button type="button" disabled={isLoading || user.locked}
+                            onClick={() => changeAccess(user, true)}
+                            aria-label={'Thu hồi phiên của ' + user.username}
+                            title="Đăng xuất khỏi mọi thiết bị"
+                            className="p-1.5 rounded hover:bg-gray-100 disabled:opacity-50">
+                            <LogOut size={16} />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -437,6 +443,7 @@ export default function UserManagement() {
                 <label className="block text-sm font-medium mb-1 text-gray-700">Chức vụ hệ thống</label>
                 <select
                   value={formRole}
+                  disabled={!isAddingNew && editingUser?.username === currentName}
                   onChange={e => setFormRole(e.target.value)}
                   className="w-full px-3 py-2 border border-gray-300 rounded focus:border-blue-500 outline-none"
                 >

@@ -1,3 +1,4 @@
+const { sessionKey, sessionValid } = require('../utils/sessions');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { normalizeRole, hasProjectAccess, getProjectPermissionEntry } = require('../utils/projectAccess');
@@ -15,15 +16,20 @@ const verifyToken = (req, res, next) => {
     const decoded = jwt.verify(token, jwtSecret, { algorithms: ['HS256'] });
 
     User.findById(decoded.userId)
-      .select('username role allowedProjects projectPermissions labelingShuffleSeed +passwordVersion')
+      .select('username role allowedProjects projectPermissions labelingShuffleSeed locked +passwordVersion +revokedSessions')
       .then((user) => {
         if (!user) {
           return res.status(403).json({ message: 'Người dùng không còn tồn tại!' });
         }
 
         // Legacy tokens and accounts both start at zero until the first change.
-        if ((decoded.passwordVersion ?? 0) !== (user.passwordVersion ?? 0)) {
-          return res.status(401).json({ message: 'Mật khẩu đã thay đổi. Vui lòng đăng nhập lại.' });
+        const session = {
+          key: sessionKey(token),
+          version: decoded.passwordVersion ?? 0,
+          expiresAt: decoded.exp ? new Date(decoded.exp * 1000) : new Date(8640000000000000)
+        };
+        if (!sessionValid(user, session)) {
+          return res.status(401).json({ message: 'Phiên đăng nhập đã hết hiệu lực. Vui lòng đăng nhập lại.' });
         }
 
         req.user = {
@@ -35,6 +41,7 @@ const verifyToken = (req, res, next) => {
           labelingShuffleSeed: user.labelingShuffleSeed || null
         };
 
+        Object.defineProperty(req.user, 'session', { value: session });
         return next();
       })
       .catch((error) => {

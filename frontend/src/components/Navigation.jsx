@@ -53,9 +53,10 @@ export default function Navigation({ compact: initiallyCompact = false }) {
   const toggleLabel = compact ? 'Mở rộng menu chính' : 'Thu gọn menu chính';
   const handleLogout = async () => {
     const token = localStorage.getItem('token');
+    let confirmed = !token;
     if (token) {
       try {
-        await fetch('/api/auth-activity', {
+        const response = await fetch('/api/auth-activity', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -66,16 +67,19 @@ export default function Navigation({ compact: initiallyCompact = false }) {
             reason: 'manual_logout'
           })
         });
+        confirmed = response.ok || [401, 403].includes(response.status);
       } catch (error) {
         console.error('Không gửi được log đăng xuất:', error);
       }
     }
 
+    if (token !== localStorage.getItem('token')) return;
     localStorage.removeItem('token');
     localStorage.removeItem('userRole');
     localStorage.removeItem('user'); 
     clearAuthImageCache();
-    toast.info('Đã đăng xuất.');
+    if (confirmed) toast.info('Đã đăng xuất.');
+    else toast.warning('Đã thoát trên máy này. Chưa xác nhận được việc thu hồi phiên trên máy chủ.');
     navigate('/login');
   };
 

@@ -1,5 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
+const { randomUUID } = require('node:crypto');
+const { revokeSession } = require('../utils/sessions');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { jwtSecret } = require('../config/security');
@@ -66,7 +68,7 @@ function createAuthRouter(options = {}) {
         return res.status(400).json({ message: 'Sai tên đăng nhập hoặc mật khẩu!' });
       }
       const isMatch = await bcrypt.compare(password, user.password);
-      if (!isMatch) {
+      if (!isMatch || user.locked) {
         logAuthEvent({ type: 'LOGIN_FAILED', username: user.username, role: user.role, reason: 'invalid_credentials', req });
         return res.status(400).json({ message: 'Sai tên đăng nhập hoặc mật khẩu!' });
       }
@@ -74,7 +76,7 @@ function createAuthRouter(options = {}) {
       const token = jwt.sign(
         { userId: user._id, role: normalizeRole, passwordVersion: user.passwordVersion ?? 0 },
         jwtSecret,
-        { algorithm: 'HS256', expiresIn: process.env.JWT_EXPIRES_IN || '1h' }
+        { algorithm: 'HS256', jwtid: randomUUID(), expiresIn: process.env.JWT_EXPIRES_IN || '1h' }
       );
       void record(user, 'login');
       logAuthEvent({ type: 'LOGIN_SUCCESS', username: user.username, role: normalizeRole, req });
@@ -92,6 +94,7 @@ function createAuthRouter(options = {}) {
     const { username, role, userId } = req.user;
     logAuthEvent({ type: event, username, role, req });
     if (logout) {
+      await revokeSession(userId, req.user.session);
       await Presence.updateMany({ userId, loggedOut: false }, { $set: { loggedOut: true } })
         .catch(() => console.warn('Không cập nhật được trạng thái đăng xuất.'));
     }

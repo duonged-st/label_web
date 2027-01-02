@@ -11,7 +11,15 @@ const { getProjectValidPartIds } = require('../utils/imageParts');
 const { withProjectWriteLocks } = require('../utils/projectWriteLock');
 const { validateAccountCredentials, normalizeManagedRole, validateNewPassword } = require('../utils/accountSecurity');
 const { verifyAdmin } = require('../middleware/authmiddleware');
+const { z } = require('zod');
+const { invalidateAll } = require('../utils/sessions');
+const { loadFreshUser } = require('../utils/freshUser');
 const router = express.Router();
+
+// Serialize admin changes alongside project grants. An active admin must always
+// authorize a change to someone else, including simultaneous cross-demotions.
+const ADMIN_LOCK = '!account-admin';
+const activeAdmin = async user => (await loadFreshUser(user))?.role === 'admin';
 
 const POPULATE_PROJECT_PERM_FIELDS = 'name splitPercent splitRatios imagesPerPart evenPartCount';
 
@@ -335,7 +343,8 @@ router.post('/users', verifyAdmin, async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    const createOutcome = await withProjectWriteLocks(requestedIds, async () => {
+    const createOutcome = await withProjectWriteLocks([ADMIN_LOCK, ...requestedIds], async () => {
+      if (!(await activeAdmin(req.user))) return { status: 403, message: 'Quyền quản trị đã thay đổi.' };
       const projectValidation = await validateAllowedProjects(requestedIds);
       if (projectValidation.error) {
         return { status: 400, message: projectValidation.error };
@@ -427,8 +436,8 @@ router.put('/users/:id/password', verifyAdmin, passwordChangeLimiter, async (req
   if (error) return res.status(400).json({ message: error });
 
   try {
-    const admin = await User.findById(req.user.userId).select('password role');
-    if (admin?.role !== 'admin' || !(await bcrypt.compare(currentPassword, admin.password))) {
+    const admin = await User.findById(req.user.userId).select('password role locked');
+    if (admin?.role !== 'admin' || admin.locked || !(await bcrypt.compare(currentPassword, admin.password))) {
       return res.status(403).json({ message: 'Mật khẩu hiện tại của bạn không đúng.' });
     }
     const self = admin._id.equals(req.params.id);
@@ -440,10 +449,14 @@ router.put('/users/:id/password', verifyAdmin, passwordChangeLimiter, async (req
 
     // If another change won the race, never overwrite it with a stale request.
     const password = await bcrypt.hash(newPassword, 10);
-    const result = await User.updateOne(
-      { _id: target._id, password: target.password },
-      { $set: { password }, $inc: { passwordVersion: 1 } }
-    );
+    const result = await withProjectWriteLocks([ADMIN_LOCK], async () => {
+      if (!(await activeAdmin(req.user))) return null;
+      return User.updateOne(
+        { _id: target._id, password: target.password },
+        { $set: { password }, ...invalidateAll }
+      );
+    });
+    if (!result) return res.sendStatus(403);
     if (!result.modifiedCount) {
       return res.status(409).json({ message: 'Tài khoản đã thay đổi. Hãy tải lại trang rồi thử lại.' });
     }
@@ -504,10 +517,17 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
     let updateOutcome = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       const lockIdSet = new Set(lockIds);
-      const attemptResult = await withProjectWriteLocks(lockIds, async () => {
+      const attemptResult = await withProjectWriteLocks([ADMIN_LOCK, ...lockIds], async () => {
         const existingUser = await User.findById(userId).select('projectPermissions role allowedProjects');
         if (!existingUser) {
           return { status: 404, message: 'Không tìm thấy người dùng này!' };
+        }
+
+        if (!(await activeAdmin(req.user))) {
+          return { status: 403, message: 'Quyền quản trị đã thay đổi.' };
+        }
+        if (existingUser.role !== normalizedRole && normalizeId(req.user.userId) === normalizeId(userId)) {
+          return { status: 409, message: 'Không thể tự thay đổi vai trò quản trị.' };
         }
 
         const freshUserProjectIds = collectUserProjectIds(existingUser);
@@ -546,6 +566,7 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
           userId,
           {
             role: normalizedRole,
+            ...(existingUser.role !== normalizedRole ? invalidateAll : {}),
             allowedProjects: syncResult.allowedProjectIds,
             projectPermissions: syncResult.projectPermissions
           },
@@ -600,25 +621,34 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
   }
 });
 
-router.delete('/users/:id', verifyAdmin, async (req, res) => {
-  const userId = req.params.id;
+const lockRequest = z.object({ locked: z.boolean() }).strict();
 
-  try {
-    if (String(req.user.userId) === String(userId)) {
-      return res.status(400).json({ message: 'Không thể tự xóa tài khoản đang đăng nhập!' });
-    }
-
-    const deletedUser = await User.findByIdAndDelete(userId);
-    if (!deletedUser) {
-      return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
-    }
-
-    req.audit?.('user_delete', { targetUserId: deletedUser._id });
-    return res.status(200).json({ message: 'Đã xóa người dùng thành công!' });
-  } catch (error) {
-    console.error('Lỗi xóa user:', error);
-    return res.status(500).json({ message: 'Lỗi server khi xóa người dùng' });
+async function changeAccount(req, res) {
+  const id = normalizeId(req.params.id);
+  if (!mongoose.isObjectIdOrHexString(id)) return res.sendStatus(400);
+  const revoke = req.method === 'POST';
+  const parsed = lockRequest.safeParse(req.method === 'DELETE' ? { locked: true } : req.body);
+  if (!revoke && !parsed.success) return res.status(400).json({ message: 'Trạng thái không hợp lệ.' });
+  if (id === normalizeId(req.user.userId)) {
+    return res.status(409).json({ message: 'Không thể thực hiện thao tác này với tài khoản đang đăng nhập.' });
   }
-});
+
+  return withProjectWriteLocks([ADMIN_LOCK], async () => {
+    if (!(await activeAdmin(req.user))) return res.sendStatus(403);
+    const locked = parsed.data?.locked;
+    const change = revoke ? invalidateAll : { $set: { locked }, ...(locked ? invalidateAll : {}) };
+    const previous = await User.findByIdAndUpdate(id, change, { returnDocument: 'before' }).select('locked');
+    if (!previous) return res.status(404).json({ message: 'Không tìm thấy người dùng.' });
+    const action = revoke ? 'session_revoke' : locked ? 'user_lock' : 'user_unlock';
+    await req.audit?.(action, { targetUserId: previous._id });
+    return res.json({ locked: revoke ? Boolean(previous.locked) : locked,
+      message: revoke ? 'Đã thu hồi toàn bộ phiên đăng nhập.' : locked ? 'Đã khóa tài khoản.' : 'Đã mở khóa tài khoản.' });
+  });
+}
+
+router.patch('/users/:id/lock', verifyAdmin, changeAccount);
+router.post('/users/:id/revoke-sessions', verifyAdmin, changeAccount);
+// Older clients must never hard-delete an annotator.
+router.delete('/users/:id', verifyAdmin, changeAccount);
 
 module.exports = router;
