@@ -1,6 +1,5 @@
 const mongoose = require('mongoose');
 const Image = require('../../models/Image');
-const User = require('../../models/User');
 const Segmentation = require('../../models/Segmentation');
 const FinalMask = require('../../models/FinalMask');
 const { filterAccessibleImagesForProject } = require('../../utils/imageParts');
@@ -20,21 +19,22 @@ const {
 const { evaluateRegionsOffThread } = require('../../workers/maskWorkerPool');
 const { resolveSegmentationSummaries, resolveLegacyAnnotationDoc } = require('../../utils/legacySegmentationCache');
 const { hasPendingRecovery, reconcileInterruptedApprovals } = require('../../utils/finalMaskRecovery');
-const { fail, projectAccess, accessImage, catalogFor } = require('./access');
+const { fail, requireFreshUser, projectAccess, accessImage, catalogFor } = require('./access');
 
 // Personal status is independent of Classification evaluations.
 async function getProjectSegmentationSummary(user, projectId) {
   return withProjectWriteLock(projectId, async () => {
-    const project = await projectAccess(user, projectId);
+    const freshUser = await requireFreshUser(user);
+    const project = await projectAccess(freshUser, projectId);
     const classes = await catalogFor(project);
     const images = await Image.find({ projectId: project._id, deletionPending: { $ne: true } })
       .select('_id projectId partId uploadDate createdAt')
       .lean();
-    const accessibleImages = await filterAccessibleImagesForProject(user, project, images);
+    const accessibleImages = await filterAccessibleImagesForProject(freshUser, project, images);
     const ids = accessibleImages.map((image) => image._id);
     const summaries = await resolveSegmentationSummaries(Segmentation, {
       projectId: project._id,
-      userId: new mongoose.Types.ObjectId(user.userId),
+      userId: new mongoose.Types.ObjectId(freshUser.userId),
       imageId: { $in: ids }
     });
     const annotations = summaries.map((item) => ({
@@ -57,8 +57,7 @@ async function predictImageSam(user, imageId, body, signal, { onActivityImage, p
   const { image: initialImage } = await accessImage(user, imageId, onActivityImage);
   // A project may be reassigned while this request is queued or running.
   const currentImage = async () => {
-    const account = await User.findById(user.userId).select('role allowedProjects projectPermissions');
-    if (!account) fail(403, 'Tài khoản không còn tồn tại.');
+    const account = await requireFreshUser(user);
     return accessImage(account, imageId);
   };
   return enqueueMedSam({
@@ -81,8 +80,7 @@ async function precomputeImageSam(user, imageId, signal, { onActivityImage } = {
   const { image } = await accessImage(user, imageId, onActivityImage);
   const imageKey = getImageObjectName(image);
   const verifyAccess = async () => {
-    const account = await User.findById(user.userId).select('role allowedProjects projectPermissions');
-    if (!account) fail(403, 'Tài khoản không còn tồn tại.');
+    const account = await requireFreshUser(user);
     return accessImage(account, imageId);
   };
   return enqueueMedSamPrecompute({
@@ -103,9 +101,10 @@ async function loadOrSaveImageSegmentation(user, imageId, { isPut = false, body 
     if (hasPendingRecovery(initial.image._id)) {
       await reconcileInterruptedApprovals({ imageId: initial.image._id });
     }
-    const { image, project } = await accessImage(user, imageId, onActivityImage);
+    const freshUser = await requireFreshUser(user);
+    const { image, project } = await accessImage(freshUser, imageId, onActivityImage);
     const classes = await catalogFor(project);
-    const query = { imageId: image._id, userId: user.userId };
+    const query = { imageId: image._id, userId: freshUser.userId };
     let annotation = await Segmentation.findOne(query).lean();
     let unchanged = false;
     let emptyEffectiveMask = false;
@@ -133,6 +132,10 @@ async function loadOrSaveImageSegmentation(user, imageId, { isPut = false, body 
       } else {
         emptyEffectiveMask = maskStats.emptyRegionIds.length > 0;
       }
+
+      // Re-verify latest DB permissions right before writing in case role/account changed during off-thread work.
+      const commitUser = await requireFreshUser(freshUser);
+      await accessImage(commitUser, imageId, onActivityImage);
 
       if (annotation) {
         if (

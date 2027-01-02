@@ -97,6 +97,30 @@ const validateImagesPerPart = (value) => {
 const isActiveImagesPerPart = (value) =>
   value !== null && value !== undefined && value !== false && value !== 0;
 
+const parseStrictEvenPartCount = (value) => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 && value <= 100 ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : null;
+  }
+  return null;
+};
+
+const validateEvenPartCount = (value) => {
+  const parsed = parseStrictEvenPartCount(value);
+  if (parsed === null) {
+    throw createHttpError(400, 'Số phần chia đều phải là số nguyên từ 1 đến 100.');
+  }
+  return parsed;
+};
+
+const isActiveEvenPartCount = (value) =>
+  value !== null && value !== undefined && value !== false && value !== 0;
+
 const parseStrictMinSegmentationRaters = (value) => {
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) && value >= 1 && value <= 50 ? value : null;
@@ -175,6 +199,14 @@ const parseUpdateSplitConfig = (nextBody) => {
     splitConfigChanged = true;
   }
 
+  if (nextBody.evenPartCount !== undefined && nextBody.evenPartCount !== null) {
+    nextBody.evenPartCount = validateEvenPartCount(nextBody.evenPartCount);
+    splitConfigChanged = true;
+  } else if (nextBody.evenPartCount === null) {
+    nextBody.evenPartCount = null;
+    splitConfigChanged = true;
+  }
+
   // Keep splitRatios and splitPercent synchronized regardless of which field the caller provided.
   if (Array.isArray(nextBody.splitRatios) && nextBody.splitRatios.length > 0) {
     nextBody.splitPercent = nextBody.splitRatios[0] || 100;
@@ -192,6 +224,20 @@ const getEffectiveSplitConfig = (doc = {}) => {
       return {
         mode: 'imageCount',
         imagesPerPart: ipp,
+        evenPartCount: null,
+        splitRatios: [],
+        splitPercent: doc?.splitPercent ?? 100
+      };
+    }
+  }
+
+  if (isActiveEvenPartCount(doc?.evenPartCount)) {
+    const epc = parseStrictEvenPartCount(doc.evenPartCount);
+    if (epc !== null) {
+      return {
+        mode: 'evenParts',
+        imagesPerPart: null,
+        evenPartCount: epc,
         splitRatios: [],
         splitPercent: doc?.splitPercent ?? 100
       };
@@ -202,6 +248,7 @@ const getEffectiveSplitConfig = (doc = {}) => {
   return {
     mode: 'percentage',
     imagesPerPart: null,
+    evenPartCount: null,
     splitRatios: effectiveRatios,
     splitPercent: effectiveRatios[0] || 100
   };
@@ -212,6 +259,9 @@ const areEffectiveSplitConfigsEqual = (left, right) => {
   if (left.mode === 'imageCount') {
     return left.imagesPerPart === right.imagesPerPart;
   }
+  if (left.mode === 'evenParts') {
+    return left.evenPartCount === right.evenPartCount;
+  }
   const leftRatios = left.splitRatios || [];
   const rightRatios = right.splitRatios || [];
   return leftRatios.length === rightRatios.length &&
@@ -219,9 +269,15 @@ const areEffectiveSplitConfigsEqual = (left, right) => {
 };
 
 const resolveUpdateSplitConfig = (nextBody = {}, existingProject = {}) => {
-  const useImagesPerPart = nextBody.imagesPerPart !== undefined
+  const explicitlyImageCount = isActiveImagesPerPart(nextBody.imagesPerPart);
+  const explicitlyEvenParts = isActiveEvenPartCount(nextBody.evenPartCount);
+  const explicitlyPercentage = nextBody.evenPartCount === null && nextBody.imagesPerPart === null
+    || (Array.isArray(nextBody.splitRatios) && nextBody.splitRatios.length > 0)
+    || nextBody.splitPercent !== undefined;
+
+  const useImagesPerPart = explicitlyImageCount
     ? nextBody.imagesPerPart
-    : (existingProject.imagesPerPart ?? null);
+    : (explicitlyEvenParts || nextBody.imagesPerPart === null ? null : (existingProject.imagesPerPart ?? null));
 
   if (isActiveImagesPerPart(useImagesPerPart)) {
     const ipp = validateImagesPerPart(useImagesPerPart);
@@ -250,13 +306,37 @@ const resolveUpdateSplitConfig = (nextBody = {}, existingProject = {}) => {
       effective: {
         mode: 'imageCount',
         imagesPerPart: ipp,
+        evenPartCount: null,
         splitRatios: [],
         splitPercent: syncedSplitPercent ?? existingProject.splitPercent ?? 100
       },
       persistFields: {
         imagesPerPart: ipp,
+        evenPartCount: null,
         ...(syncedSplitRatios !== undefined ? { splitRatios: syncedSplitRatios } : {}),
         ...(syncedSplitPercent !== undefined ? { splitPercent: syncedSplitPercent } : {})
+      }
+    };
+  }
+
+  const useEvenPartCount = explicitlyEvenParts
+    ? nextBody.evenPartCount
+    : (nextBody.evenPartCount === null || explicitlyPercentage ? null : (existingProject.evenPartCount ?? null));
+
+  if (isActiveEvenPartCount(useEvenPartCount)) {
+    const epc = validateEvenPartCount(useEvenPartCount);
+    return {
+      effective: {
+        mode: 'evenParts',
+        imagesPerPart: null,
+        evenPartCount: epc,
+        splitRatios: [],
+        splitPercent: existingProject.splitPercent ?? 100
+      },
+      persistFields: {
+        imagesPerPart: null,
+        evenPartCount: epc,
+        splitRatios: []
       }
     };
   }
@@ -287,11 +367,13 @@ const resolveUpdateSplitConfig = (nextBody = {}, existingProject = {}) => {
     effective: {
       mode: 'percentage',
       imagesPerPart: null,
+      evenPartCount: null,
       splitRatios: effectiveRatios,
       splitPercent: effectiveSplitPercent
     },
     persistFields: {
       imagesPerPart: null,
+      evenPartCount: null,
       splitRatios: effectiveRatios,
       splitPercent: effectiveSplitPercent
     }
@@ -305,14 +387,29 @@ const assertSplitFeasible = (imagesCount, nextBody, existingProject = {}) => {
 
   const { effective } = resolveUpdateSplitConfig(nextBody, existingProject);
   if (effective.mode === 'imageCount') {
-    const parts = buildProjectParts(imagesCount, [], 100, effective.imagesPerPart);
+    const parts = buildProjectParts(imagesCount, [], 100, effective.imagesPerPart, null);
     if (!Array.isArray(parts) || parts.length < 1 || parts.some((part) => (part.endIndex - part.startIndex) <= 0)) {
       throw createHttpError(400, 'Không đủ ảnh để chia theo cấu hình phần.');
     }
     return;
   }
 
-  const parts = buildProjectParts(imagesCount, effective.splitRatios, effective.splitPercent, null);
+  if (effective.mode === 'evenParts') {
+    if (effective.evenPartCount > imagesCount) {
+      throw createHttpError(400, 'Không đủ ảnh để chia theo số phần đã chọn.');
+    }
+    const parts = buildProjectParts(imagesCount, [], 100, null, effective.evenPartCount);
+    if (
+      !Array.isArray(parts) ||
+      parts.length !== effective.evenPartCount ||
+      parts.some((part) => (part.endIndex - part.startIndex) <= 0)
+    ) {
+      throw createHttpError(400, 'Không đủ ảnh để chia theo số phần đã chọn.');
+    }
+    return;
+  }
+
+  const parts = buildProjectParts(imagesCount, effective.splitRatios, effective.splitPercent, null, null);
   if (
     !Array.isArray(parts) ||
     parts.length !== effective.splitRatios.length ||
@@ -332,6 +429,7 @@ module.exports = {
   validateLabels,
   planLabelUpdate,
   validateSplitRatios,
+  validateEvenPartCount,
   normalizeMinSegmentationRaters,
   validateMinSegmentationRaters,
   normalizeCreateSplitConfig,

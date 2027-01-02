@@ -24,7 +24,20 @@ export const normalizeRatiosFromProject = (project) => {
   return [100];
 };
 
-export const buildParts = (project, ratios, splitMode = 'percentage', imagesPerPart = 100) => {
+export const isValidEvenPartCount = (value) => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 && value <= 100;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return false;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100;
+  }
+  return false;
+};
+
+export const buildParts = (project, ratios, splitMode = 'percentage', imagesPerPart = 100, evenPartCount = 2) => {
   const totalImages = Number(project?.imageCount || 0);
   if (!totalImages) return [];
 
@@ -39,6 +52,32 @@ export const buildParts = (project, ratios, splitMode = 'percentage', imagesPerP
       parts.push({
         partId: String(parts.length + 1),
         label: `Phần ${parts.length + 1}`,
+        start,
+        end,
+        ratio: Math.round((count / totalImages) * 100),
+        count
+      });
+      start = end + 1;
+    }
+
+    return parts;
+  }
+
+  if (splitMode === 'evenParts') {
+    if (!isValidEvenPartCount(evenPartCount)) return [];
+    const requestedParts = Number(evenPartCount);
+    const numParts = Math.min(totalImages, requestedParts);
+    const baseSize = Math.floor(totalImages / numParts);
+    const remainder = totalImages % numParts;
+    const parts = [];
+    let start = 1;
+
+    for (let index = 0; index < numParts; index += 1) {
+      const count = baseSize + (index < remainder ? 1 : 0);
+      const end = start + count - 1;
+      parts.push({
+        partId: String(index + 1),
+        label: `Phần ${index + 1}`,
         start,
         end,
         ratio: Math.round((count / totalImages) * 100),
@@ -71,7 +110,8 @@ export const buildParts = (project, ratios, splitMode = 'percentage', imagesPerP
       label: `Phần ${index + 1}`,
       start,
       end,
-      ratio
+      ratio,
+      count: end - start + 1
     });
 
     start = end + 1;
@@ -103,14 +143,47 @@ export const buildSavedParts = (selectedProject) => {
   if (!selectedProject?.imageCount) return [];
   const counts = selectedProject.partCounts || {};
   const ids = new Set(Object.keys(counts));
-  if (!selectedProject.imagesPerPart) {
+  const hasCountMode = Number.isInteger(Number(selectedProject.imagesPerPart)) && Number(selectedProject.imagesPerPart) > 0;
+  const hasEvenMode = isValidEvenPartCount(selectedProject.evenPartCount);
+  if (!hasCountMode && !hasEvenMode) {
     normalizeRatiosFromProject(selectedProject).forEach((_, index) => ids.add(String(index + 1)));
+  } else if (hasEvenMode && ids.size === 0) {
+    const evenCount = Number(selectedProject.evenPartCount);
+    for (let i = 1; i <= evenCount; i += 1) ids.add(String(i));
   }
   return [...ids].sort((a, b) => Number(a) - Number(b)).map((partId) => ({
     partId,
     label: `Phần ${partId}`,
     count: counts[partId] || 0
   }));
+};
+
+export const getProjectSplitConfig = (project) => {
+  const ipp = Number(project?.imagesPerPart);
+  if (Number.isInteger(ipp) && ipp > 0) {
+    return { mode: 'imageCount', imagesPerPart: ipp, evenPartCount: 2, ratios: normalizeRatiosFromProject(project) };
+  }
+  if (isValidEvenPartCount(project?.evenPartCount)) {
+    return { mode: 'evenParts', imagesPerPart: 100, evenPartCount: Number(project.evenPartCount), ratios: normalizeRatiosFromProject(project) };
+  }
+  return { mode: 'percentage', imagesPerPart: 100, evenPartCount: 2, ratios: normalizeRatiosFromProject(project) };
+};
+
+export const isSplitConfigChanged = (project, splitMode, splitRatiosDraft, imagesPerPart, evenPartCount) => {
+  if (!project) return false;
+  const saved = getProjectSplitConfig(project);
+  if (saved.mode !== splitMode) return true;
+  if (splitMode === 'imageCount') return Number(imagesPerPart) !== saved.imagesPerPart;
+  if (splitMode === 'evenParts') return Number(evenPartCount) !== saved.evenPartCount;
+  const draft = Array.isArray(splitRatiosDraft) ? splitRatiosDraft.map(Number) : [];
+  return draft.length !== saved.ratios.length || draft.some((ratio, idx) => ratio !== saved.ratios[idx]);
+};
+
+export const doesSavedDifferFromPreview = (savedParts = [], previewParts = []) => {
+  if (!savedParts.length || !previewParts.length) return false;
+  if (savedParts.length !== previewParts.length) return true;
+  const savedMap = new Map(savedParts.map((part) => [String(part.partId), Number(part.count || 0)]));
+  return previewParts.some((part) => savedMap.get(String(part.partId)) !== Number(part.count || 0));
 };
 
 export const formatPermissionSummary = (user, selectedProject, savedParts) => {
@@ -142,6 +215,11 @@ export const isSinglePartProject = (project) => {
   if (!project || project.splitPending) return false;
   const imagesPerPart = Number(project.imagesPerPart);
   if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
+  const evenPartCount = Number(project.evenPartCount);
+  if (Number.isInteger(evenPartCount) && evenPartCount > 1) return false;
+  if (Number.isInteger(evenPartCount) && evenPartCount === 1) {
+    return Number(project.partSequence || 0) <= 1;
+  }
   const effectiveRatios = normalizeRatiosFromProject(project);
   return effectiveRatios.length === 1 && effectiveRatios[0] === 100 && Number(project.partSequence || 0) <= 1;
 };
@@ -158,6 +236,11 @@ export const getProjectPartIds = (project) => {
   const imagesPerPart = Number(project?.imagesPerPart);
   if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) {
     const count = Math.max(1, Number(project?.partSequence || 1));
+    return Array.from({ length: count }, (_, idx) => String(idx + 1));
+  }
+
+  if (isValidEvenPartCount(project?.evenPartCount)) {
+    const count = Math.max(1, Number(project?.partSequence || project.evenPartCount || 1));
     return Array.from({ length: count }, (_, idx) => String(idx + 1));
   }
 

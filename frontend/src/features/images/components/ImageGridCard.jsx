@@ -141,6 +141,7 @@ export default function ImageGridCard({
         </h3>
         <p className="text-xs text-gray-500 mb-1.5 truncate">
           Dự án: <span className="font-medium text-gray-700">{image.projectId?.name || 'Không xác định'}</span>
+          {image.partId ? <span className="text-gray-500"> · Phần {image.partId}</span> : null}
         </p>
 
         {!image.deletionPending && (

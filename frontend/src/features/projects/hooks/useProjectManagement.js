@@ -5,7 +5,11 @@ import {
   buildParts,
   buildSavedParts,
   computeEvenSplit,
+  doesSavedDifferFromPreview,
+  getProjectSplitConfig,
   getUserProjectPermission,
+  isSplitConfigChanged as checkSplitConfigChanged,
+  isValidEvenPartCount,
   isValidRatios,
   normalizeRatiosFromProject
 } from '../utils/projectSplit';
@@ -28,42 +32,53 @@ export function useProjectManagement() {
   const [isSavingAccess, setIsSavingAccess] = useState(false);
   const [deletingProjectId, setDeletingProjectId] = useState(null);
   const [savingEditId, setSavingEditId] = useState(null);
-  const [splitMode, setSplitMode] = useState('percentage'); // 'percentage' | 'imageCount'
+  const [splitMode, setSplitMode] = useState('percentage'); // 'percentage' | 'imageCount' | 'evenParts'
   const [imagesPerPart, setImagesPerPart] = useState(100);
+  const [evenPartCount, setEvenPartCount] = useState(2);
 
   const selectedProject = datasets.find((dataset) => dataset._id === selectedProjectId) || null;
   const selectedUser = users.find((user) => user._id === selectedUserId) || null;
   const ratiosAreValid = splitMode === 'percentage'
     ? isValidRatios(splitRatiosDraft)
-    : Number.isInteger(Number(imagesPerPart)) && Number(imagesPerPart) > 0;
+    : splitMode === 'evenParts'
+      ? isValidEvenPartCount(evenPartCount)
+      : Number.isInteger(Number(imagesPerPart)) && Number(imagesPerPart) > 0;
 
   // Preview ranges belong to the draft. Permissions refer to persistent part IDs.
   const previewParts = useMemo(
-    () => (ratiosAreValid ? buildParts(selectedProject, splitRatiosDraft, splitMode, imagesPerPart) : []),
-    [selectedProject, splitRatiosDraft, splitMode, imagesPerPart, ratiosAreValid]
+    () => (ratiosAreValid ? buildParts(selectedProject, splitRatiosDraft, splitMode, imagesPerPart, evenPartCount) : []),
+    [selectedProject, splitRatiosDraft, splitMode, imagesPerPart, evenPartCount, ratiosAreValid]
   );
 
   const savedParts = useMemo(() => buildSavedParts(selectedProject), [selectedProject]);
 
-  const splitHasEmptyParts = splitMode === 'percentage' && ratiosAreValid && previewParts.length < splitRatiosDraft.length;
+  const splitHasEmptyParts = (splitMode === 'percentage' && ratiosAreValid && previewParts.length < splitRatiosDraft.length)
+    || (splitMode === 'evenParts' && ratiosAreValid && Number(evenPartCount) > Number(selectedProject?.imageCount || 0));
+
+  const isSplitConfigChanged = useMemo(
+    () => checkSplitConfigChanged(selectedProject, splitMode, splitRatiosDraft, imagesPerPart, evenPartCount),
+    [selectedProject, splitMode, splitRatiosDraft, imagesPerPart, evenPartCount]
+  );
+
+  const savedDiffersFromPreview = useMemo(
+    () => doesSavedDifferFromPreview(savedParts, previewParts),
+    [savedParts, previewParts]
+  );
 
   useEffect(() => {
     if (!selectedProject) {
       setSplitRatiosDraft([100]);
       setSplitMode('percentage');
       setImagesPerPart(100);
+      setEvenPartCount(2);
       return;
     }
 
+    const config = getProjectSplitConfig(selectedProject);
     setSplitRatiosDraft(normalizeRatiosFromProject(selectedProject));
-
-    if (selectedProject.imagesPerPart && selectedProject.imagesPerPart > 0) {
-      setSplitMode('imageCount');
-      setImagesPerPart(selectedProject.imagesPerPart);
-    } else {
-      setSplitMode('percentage');
-      setImagesPerPart(100);
-    }
+    setSplitMode(config.mode);
+    setImagesPerPart(config.imagesPerPart);
+    setEvenPartCount(config.evenPartCount);
   }, [selectedProject]);
 
   useEffect(() => {
@@ -221,32 +236,39 @@ export function useProjectManagement() {
     setImagesPerPart(newIpp);
   };
 
+  const handleChangeEvenPartCount = (e) => {
+    setEvenPartCount(e.target.value);
+  };
+
   const handleSaveSplit = async () => {
     if (!selectedProject) return;
 
     if (!ratiosAreValid) {
       const msg = splitMode === 'percentage'
         ? 'Tỉ lệ chưa hợp lệ. Mỗi phần phải là bội số 10 và tổng phải bằng 100%.'
-        : 'Số ảnh/phần phải là số nguyên dương.';
+        : splitMode === 'evenParts'
+          ? 'Số phần chia đều phải là số nguyên từ 1 đến 100.'
+          : 'Số ảnh/phần phải là số nguyên dương.';
       toast.warning(msg);
       return;
     }
 
     if (splitHasEmptyParts) {
-      toast.warning('Không đủ ảnh để chia theo cấu hình phần hiện tại. Vui lòng giảm số phần hoặc chọn "Chia đều".');
+      toast.warning('Không đủ ảnh để chia theo cấu hình phần hiện tại. Vui lòng giảm số phần.');
       return;
     }
 
     setIsSavingSplit(true);
     const toastId = toast.loading('Đang cập nhật cấu hình chia phần...');
     try {
+      const payload = splitMode === 'imageCount'
+        ? { imagesPerPart: Number(imagesPerPart), evenPartCount: null }
+        : splitMode === 'evenParts'
+          ? { evenPartCount: Number(evenPartCount), imagesPerPart: null, splitRatios: [] }
+          : { splitRatios: splitRatiosDraft, imagesPerPart: null, evenPartCount: null };
       const data = await requestJson(`/projects/${selectedProject._id}`, {
         method: 'PUT',
-        body: JSON.stringify(
-          splitMode === 'imageCount'
-            ? { imagesPerPart }
-            : { splitRatios: splitRatiosDraft, imagesPerPart: null }
-        )
+        body: JSON.stringify(payload)
       });
 
       toast.update(toastId, {
@@ -405,11 +427,14 @@ export function useProjectManagement() {
     splitMode,
     setSplitMode,
     imagesPerPart,
+    evenPartCount,
     splitRatiosDraft,
     ratiosAreValid,
     previewParts,
     savedParts,
     splitHasEmptyParts,
+    isSplitConfigChanged,
+    savedDiffersFromPreview,
     selectedPartIds,
     isSavingSplit,
     isSavingAccess,
@@ -424,6 +449,7 @@ export function useProjectManagement() {
     handleRemoveRatioPart,
     handleChangeRatio,
     handleChangeImageCountMode,
+    handleChangeEvenPartCount,
     handleSaveSplit,
     handleSaveTaskTypes,
     handleSaveMinRaters,

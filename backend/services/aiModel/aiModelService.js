@@ -2,7 +2,8 @@ const AiModel = require('../../models/AiModel');
 const Project = require('../../models/Project');
 const Image = require('../../models/Image');
 const { normalizeRole } = require('../../middleware/authmiddleware');
-const { getAccessibleProjectIds, getEffectiveProjectAccess } = require('../../utils/projectAccess');
+const { SPLIT_PENDING_MESSAGE, getAccessibleProjectIds, getEffectiveProjectAccess } = require('../../utils/projectAccess');
+const { loadFreshUser } = require('../../utils/freshUser');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { getImageObjectName } = require('../../utils/imageFile');
 const { createHttpError } = require('../../utils/httpError');
@@ -73,13 +74,12 @@ async function getAiModelStatus(modelId, user) {
     const accessibleProjects = await Project.find({
       aiModelId: aiModel._id,
       _id: { $in: getAccessibleProjectIds(user) }
-    }).select('_id splitPercent splitRatios imagesPerPart partSequence +splitPending');
-    const hasAssignedPart = accessibleProjects.some((project) =>
-      getEffectiveProjectAccess(user, project).hasAccess
-    );
-    if (!hasAssignedPart) {
-      throw createHttpError(403, 'Bạn không có quyền xem model này.', {
-        body: { loaded: false, message: 'Bạn không có quyền xem model này.' }
+    }).select('_id splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending');
+    const accessList = accessibleProjects.map((project) => getEffectiveProjectAccess(user, project));
+    if (!accessList.some((access) => access.hasAccess)) {
+      const anyPending = accessList.some((access) => access.source === 'split_pending');
+      throw createHttpError(403, anyPending ? SPLIT_PENDING_MESSAGE : 'Bạn không có quyền xem model này.', {
+        body: { loaded: false, message: anyPending ? SPLIT_PENDING_MESSAGE : 'Bạn không có quyền xem model này.' }
       });
     }
   }
@@ -197,13 +197,22 @@ async function predictWithAiModel(modelId, imageId, user) {
     throw createHttpError(404, 'Không tìm thấy ảnh.');
   }
 
+  const freshUser = await loadFreshUser(user);
+  if (!freshUser) {
+    throw createHttpError(403, 'Tài khoản không còn tồn tại.');
+  }
+
   const project = await Project.findOne({ _id: image.projectId, aiModelId: aiModel._id })
-    .select('labels splitPercent splitRatios imagesPerPart partSequence +splitPending');
+    .select('labels splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending');
   if (!project) {
     throw createHttpError(403, 'Model không được gán cho dự án của ảnh này.');
   }
 
-  if (!(await canUserAccessImage(user, project, image))) {
+  const access = getEffectiveProjectAccess(freshUser, project);
+  if (access.source === 'split_pending') {
+    throw createHttpError(403, SPLIT_PENDING_MESSAGE);
+  }
+  if (!(await canUserAccessImage(freshUser, project, image))) {
     throw createHttpError(403, 'Bạn không có quyền dự đoán cho ảnh này.');
   }
 

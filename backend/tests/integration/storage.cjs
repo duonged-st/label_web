@@ -509,3 +509,84 @@ test('Deleting a project removes its AnnotationJob records when all images delet
   assert.equal(await Image.countDocuments({ projectId }), 0);
   assert.equal(await AnnotationJob.countDocuments({ projectId }), 0);
 });
+
+test('splitPending blocks explicit-permission User/Reviewer while Admin recovers; evenPartCount splits 1,000 images into 7 parts and preserves existing partIds', async t => {
+  const { projectId, imageId, owner } = await fixture(4);
+  const reviewer = await actor('reviewer', projectId);
+  await api(admin, 'PUT', '/projects/' + projectId + '/access', { userId: owner.id, partIds: ['1'] });
+  await api(admin, 'PUT', '/projects/' + projectId + '/access', { userId: reviewer.id, partIds: ['1'] });
+
+  // Force splitPending: true directly to verify explicit projectPermissions cannot bypass it.
+  await Project.updateOne({ _id: projectId }, { $set: { splitPending: true } });
+  const adminList = await api(admin, 'GET', '/projects');
+  assert.equal(adminList.find(p => p._id === projectId).splitPending, true);
+  assert.equal((await api(owner, 'GET', '/projects')).some(p => p._id === projectId), false);
+  await api(owner, 'GET', '/images?projectId=' + projectId, undefined, 403);
+  await api(owner, 'GET', '/images/' + imageId + '/file', undefined, 403);
+  await vote(owner, projectId, imageId, 'A', 403);
+  await api(reviewer, 'GET', '/segmentation/review/projects/' + projectId, undefined, 403);
+  await api(reviewer, 'GET', '/segmentation/review/images/' + imageId + '/final-mask/export/json', undefined, 403);
+
+  // Admin recovers by saving a split config.
+  await api(admin, 'PUT', '/projects/' + projectId, { splitRatios: [50, 50], imagesPerPart: null });
+  assert.equal((await Project.findById(projectId).select('+splitPending')).splitPending, undefined);
+
+  // Concurrent PUT /users/:id vs PUT /projects/:id must not resurrect a revoked grant.
+  await api(admin, 'PUT', '/projects/' + projectId + '/access', { userId: owner.id, partIds: ['1'] });
+  const unchanged = await api(admin, 'PUT', '/projects/' + projectId, { evenPartCount: 2, imagesPerPart: null });
+  assert.equal(unchanged.permissionsRevoked, false);
+  assert.deepEqual((await User.findById(owner.id).lean()).projectPermissions[0].partIds, ['1']);
+  const [splitRes, userRes] = await Promise.all([
+    api(admin, 'PUT', '/projects/' + projectId, { evenPartCount: 3, imagesPerPart: null }, 200),
+    fetch(origin + '/users/' + owner.id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + admin.token },
+      body: JSON.stringify({ role: 'reviewer', allowedProjects: [projectId] })
+    })
+  ]);
+  assert.equal(splitRes.permissionsRevoked, true);
+  assert.ok([200, 400, 409].includes(userRes.status));
+  const afterUser = await User.findById(owner.id).lean();
+  const hasPerm = afterUser.projectPermissions.some(e => String(e.projectId) === projectId && e.partIds.length > 0);
+  const hasAllowed = afterUser.allowedProjects.some(id => String(id) === projectId);
+  assert.equal(hasPerm || hasAllowed, false);
+
+  // Even split of 1,000 images into 7 parts -> exact [143 x 6, 142 x 1] and incremental upload keeps old partIds.
+  const evenProjectId = await newProject();
+  const baseKey = (await Image.findById(imageId).lean()).storageKey;
+  const bulkImages = Array.from({ length: 1000 }, (_, i) => ({
+    filename: `even_${i}.png`,
+    storageKey: baseKey,
+    path: '/api/images/placeholder',
+    projectId: evenProjectId,
+    partId: '1',
+    uploadDate: new Date(Date.now() - i * 1000)
+  }));
+  await Image.insertMany(bulkImages);
+  await api(admin, 'PUT', '/projects/' + evenProjectId, { evenPartCount: 7, imagesPerPart: null });
+  const counts = await Image.aggregate([
+    { $match: { projectId: (await Project.findById(evenProjectId))._id } },
+    { $group: { _id: '$partId', count: { $sum: 1 } } }
+  ]);
+  const byPart = Object.fromEntries(counts.map(row => [row._id, row.count]));
+  assert.deepEqual(
+    ['1', '2', '3', '4', '5', '6', '7'].map(id => byPart[id]),
+    [143, 143, 143, 143, 143, 143, 142]
+  );
+
+  // Snapshot old image partIds, upload 1 more image, confirm ALL 1,000 old partIds stay identical and new image lands in part 7.
+  const beforeUpload = await Image.find({ projectId: evenProjectId }).select('_id partId').sort('_id').lean();
+  const form = new FormData();
+  form.append('projectId', evenProjectId);
+  form.append('images', new Blob([png], { type: 'image/png' }), 'extra.png');
+  const upRes = await fetch(origin + '/upload', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + admin.token },
+    body: form
+  });
+  assert.equal(upRes.status, 200);
+  const uploaded = (await upRes.json()).data[0];
+  assert.equal(uploaded.partId, '7');
+  const afterOld = await Image.find({ _id: { $in: beforeUpload.map(d => d._id) } }).select('_id partId').sort('_id').lean();
+  assert.deepEqual(afterOld, beforeUpload);
+});

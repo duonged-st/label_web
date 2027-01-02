@@ -3,6 +3,7 @@ const { minioClient, BUCKET_NAME, isMinioNotFoundError } = require('../../config
 const Segmentation = require('../../models/Segmentation');
 const { normalizeRole } = require('../../middleware/authmiddleware');
 const {
+  SPLIT_PENDING_MESSAGE,
   normalizeId,
   getAccessibleProjectIds,
   getEffectiveProjectAccess
@@ -217,6 +218,8 @@ async function listImages(user, queryParams) {
   const parsed = parseImageListQuery(queryParams, isAdmin);
   const {
     projectId,
+    normalizedPartId,
+    invalidPartId,
     status,
     isAllLimit,
     isPersonalView,
@@ -233,6 +236,9 @@ async function listImages(user, queryParams) {
 
   if (projectId && !mongoose.isValidObjectId(projectId)) {
     throw createHttpError(400, 'ID dự án không hợp lệ!');
+  }
+  if (invalidPartId) {
+    throw createHttpError(400, 'Mã phần ảnh không hợp lệ!');
   }
 
   const query = { deletionPending: { $ne: true } };
@@ -254,20 +260,30 @@ async function listImages(user, queryParams) {
       return { totalImages: 0, totalPages: 0, currentPage: 1, images: [] };
     }
     const candidateProjects = await imageRepository.findProjectsByIds(candidateProjectIds, {
-      select: '_id splitPercent splitRatios imagesPerPart partSequence +splitPending',
+      select: '_id splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending',
       lean: true
     });
     projectsById = new Map(candidateProjects.map((project) => [normalizeId(project._id), project]));
 
     if (projectId) {
       const targetProject = projectsById.get(normalizeId(projectId));
-      if (!targetProject || !getEffectiveProjectAccess(user, targetProject).hasAccess) {
-        throw createHttpError(403, 'Bạn không có quyền xem ảnh của dự án này!');
+      const access = targetProject ? getEffectiveProjectAccess(user, targetProject) : { hasAccess: false };
+      if (!access.hasAccess) {
+        throw createHttpError(
+          403,
+          access.source === 'split_pending'
+            ? SPLIT_PENDING_MESSAGE
+            : 'Bạn không có quyền xem ảnh của dự án này!'
+        );
+      }
+      if (normalizedPartId && !access.allParts && !access.partIds.includes(normalizedPartId)) {
+        throw createHttpError(403, 'Bạn không có quyền xem phần ảnh này!');
       }
     }
 
     const accessClauses = buildUserImageAccessClauses(user, projectId || null, projectsById, {
-      includeNullPart: true
+      includeNullPart: true,
+      requestedPartId: normalizedPartId || null
     });
     if (accessClauses.length === 0) {
       return { totalImages: 0, totalPages: 0, currentPage: 1, images: [] };
@@ -277,6 +293,62 @@ async function listImages(user, queryParams) {
   }
 
   const currentUserId = user?.userId;
+  const finishInMemoryList = async (docs) => {
+    if (!hasPostFilters) {
+      const totalCount = docs.length;
+      const pageDocs = isAllLimit ? docs : docs.slice(skipCount, skipCount + parsedLimit);
+      const enriched = await enrichImagesWithStatuses(pageDocs, { currentUserId, isPersonalView, isAdmin });
+      return {
+        totalImages: totalCount,
+        totalPages: totalCount === 0 ? 0 : Math.ceil(totalCount / parsedLimit),
+        currentPage: parsedPage,
+        images: enriched
+      };
+    }
+
+    let enriched = await enrichImagesWithStatuses(docs, { currentUserId, isPersonalView, isAdmin });
+    if (status && status !== 'all') {
+      enriched = enriched.filter((image) =>
+        matchesStatusFilter(image, normalizedAnnotationType, status, isPersonalView, isAdmin)
+      );
+    }
+    if ((normalizedLabelFilter && normalizedLabelFilter !== 'all') || normalizedSearch) {
+      enriched = enriched.filter((image) =>
+        matchesSearchAndLabel(image, {
+          normalizedAnnotationType,
+          normalizedLabelFilter,
+          normalizedSearch
+        })
+      );
+    }
+    const totalCount = enriched.length;
+    const pagedImages = isAllLimit ? enriched : enriched.slice(skipCount, skipCount + parsedLimit);
+    return {
+      totalImages: totalCount,
+      totalPages: isAllLimit ? 1 : (totalCount === 0 ? 0 : Math.ceil(totalCount / parsedLimit)),
+      currentPage: isAllLimit ? 1 : parsedPage,
+      images: pagedImages
+    };
+  };
+
+  if (isAdmin && projectId && normalizedPartId) {
+    const adminLegacyProjectIds = await imageRepository.findLegacyProjectIds({ projectId: toObjectId(projectId) });
+    if (adminLegacyProjectIds.length === 0) {
+      query.partId = normalizedPartId;
+    } else {
+      const project = await imageRepository.findProjectById(projectId, {
+        select: '_id splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending',
+        lean: true
+      });
+      const allDocs = await imageRepository.queryAllImages(query);
+      const partMap = project ? await resolveProjectImagePartIds(project) : new Map();
+      const filteredDocs = allDocs
+        .map((doc) => (doc.partId ? doc : { ...doc, partId: partMap.get(normalizeId(doc._id)) || null }))
+        .filter((doc) => String(doc.partId || '') === normalizedPartId);
+      return finishInMemoryList(filteredDocs);
+    }
+  }
+
   const legacyProjectIds = !isAdmin ? await imageRepository.findLegacyProjectIds(query) : [];
 
   if (!isAdmin && legacyProjectIds.length > 0) {
@@ -302,44 +374,15 @@ async function listImages(user, queryParams) {
       .filter((doc) => {
         const project = projectsById.get(normalizeId(doc.projectId));
         const access = getEffectiveProjectAccess(user, project);
-        return Boolean(access.hasAccess && doc.partId && access.partIds.includes(String(doc.partId)));
+        return Boolean(
+          access.hasAccess &&
+          doc.partId &&
+          access.partIds.includes(String(doc.partId)) &&
+          (!normalizedPartId || String(doc.partId) === normalizedPartId)
+        );
       });
 
-    if (!hasPostFilters) {
-      const totalCount = permittedDocs.length;
-      const pageDocs = isAllLimit ? permittedDocs : permittedDocs.slice(skipCount, skipCount + parsedLimit);
-      const enriched = await enrichImagesWithStatuses(pageDocs, { currentUserId, isPersonalView, isAdmin });
-      return {
-        totalImages: totalCount,
-        totalPages: totalCount === 0 ? 0 : Math.ceil(totalCount / parsedLimit),
-        currentPage: parsedPage,
-        images: enriched
-      };
-    }
-
-    let enriched = await enrichImagesWithStatuses(permittedDocs, { currentUserId, isPersonalView, isAdmin });
-    if (status && status !== 'all') {
-      enriched = enriched.filter((image) =>
-        matchesStatusFilter(image, normalizedAnnotationType, status, isPersonalView, isAdmin)
-      );
-    }
-    if ((normalizedLabelFilter && normalizedLabelFilter !== 'all') || normalizedSearch) {
-      enriched = enriched.filter((image) =>
-        matchesSearchAndLabel(image, {
-          normalizedAnnotationType,
-          normalizedLabelFilter,
-          normalizedSearch
-        })
-      );
-    }
-    const totalCount = enriched.length;
-    const pagedImages = isAllLimit ? enriched : enriched.slice(skipCount, skipCount + parsedLimit);
-    return {
-      totalImages: totalCount,
-      totalPages: isAllLimit ? 1 : (totalCount === 0 ? 0 : Math.ceil(totalCount / parsedLimit)),
-      currentPage: isAllLimit ? 1 : parsedPage,
-      images: pagedImages
-    };
+    return finishInMemoryList(permittedDocs);
   }
 
   if (!hasPostFilters) {
@@ -400,11 +443,17 @@ async function resolveImageFileAccess(user, imageId) {
   const userRole = normalizeRole(user?.role);
   if (userRole !== 'admin') {
     const project = await imageRepository.findProjectById(image.projectId, {
-      select: '_id splitPercent splitRatios imagesPerPart partSequence +splitPending',
+      select: '_id splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending',
       lean: true
     });
-    if (!project || !getEffectiveProjectAccess(user, project).hasAccess) {
-      throw createHttpError(403, 'Bạn không có quyền xem ảnh của dự án này!');
+    const access = project ? getEffectiveProjectAccess(user, project) : { hasAccess: false };
+    if (!project || !access.hasAccess) {
+      throw createHttpError(
+        403,
+        access.source === 'split_pending'
+          ? SPLIT_PENDING_MESSAGE
+          : 'Bạn không có quyền xem ảnh của dự án này!'
+      );
     }
     if (!(await canUserAccessImage(user, project, image))) {
       throw createHttpError(403, 'Bạn không có quyền truy cập phần chứa ảnh này!');

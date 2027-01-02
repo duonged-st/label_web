@@ -7,6 +7,7 @@ import { toast } from '../../../utils/toast';
 import {
   buildImagesQueryString,
   collectLabelOptions,
+  collectPartOptions,
   readCurrentRole
 } from '../utils/imageStatus';
 
@@ -22,6 +23,9 @@ export function useImageManagement() {
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchParams] = useSearchParams();
   const [filterCategory, setFilterCategory] = useState(searchParams.get('project') || 'all');
+  const [filterPart, setFilterPart] = useState(() => (
+    searchParams.get('project') ? (searchParams.get('part') || 'all') : 'all'
+  ));
   const [drafts, setDrafts] = useState(new Set());
   const [assignment, setAssignment] = useState(null);
   const [filterLabel, setFilterLabel] = useState('all');
@@ -58,6 +62,11 @@ export function useImageManagement() {
     [projects, filterCategory, filterAnnotationType]
   );
 
+  const partOptions = useMemo(
+    () => collectPartOptions(projects, filterCategory, isAdmin),
+    [projects, filterCategory, isAdmin]
+  );
+
   // Debounce 350ms for server-side search and reset to page 1 on change
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -82,6 +91,7 @@ export function useImageManagement() {
           filterAnnotationType,
           filterStatus,
           filterCategory,
+          filterPart,
           filterLabel,
           debouncedSearch,
           isAdmin
@@ -127,7 +137,7 @@ export function useImageManagement() {
     loadImages();
     setSelectedImages([]);
     return () => controller.abort();
-  }, [page, filterAnnotationType, filterStatus, filterCategory, filterLabel, debouncedSearch, isAdmin, reloadTick]);
+  }, [page, filterAnnotationType, filterStatus, filterCategory, filterPart, filterLabel, debouncedSearch, isAdmin, reloadTick]);
 
   const handleRetryLoad = () => {
     setReloadTick((v) => v + 1);
@@ -155,6 +165,7 @@ export function useImageManagement() {
 
   const handleCategoryChange = (value) => {
     setFilterCategory(value);
+    setFilterPart('all');
     setFilterLabel('all');
     if (value !== 'all') {
       const targetProject = projectsById.get(String(value));
@@ -166,6 +177,11 @@ export function useImageManagement() {
         }
       }
     }
+    setPage(1);
+  };
+
+  const handlePartChange = (value) => {
+    setFilterPart(value);
     setPage(1);
   };
 
@@ -271,8 +287,10 @@ export function useImageManagement() {
     filterAnnotationType,
     filterStatus,
     filterCategory,
+    filterPart,
     filterLabel,
     labelOptions,
+    partOptions,
     drafts,
     assignment,
     selectedImages,
@@ -285,6 +303,7 @@ export function useImageManagement() {
     handleAnnotationTypeChange,
     handleStatusChange,
     handleCategoryChange,
+    handlePartChange,
     handleLabelChange,
     toggleImageSelection,
     handleOpenAssignment,

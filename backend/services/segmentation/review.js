@@ -18,6 +18,7 @@ const {
 } = require('../../utils/finalMaskRecovery');
 const {
   fail,
+  requireFreshUser,
   requireReviewer,
   projectAccess,
   reviewImage,
@@ -43,9 +44,11 @@ const { normalizeMinSegmentationRaters } = require('../project/projectValidation
 async function getProjectReviewQueue(user, projectId) {
   requireReviewer(user);
   return withProjectWriteLock(projectId, async () => {
-    const project = await projectAccess(user, projectId);
+    const freshUser = await requireFreshUser(user);
+    requireReviewer(freshUser);
+    const project = await projectAccess(freshUser, projectId);
     const classes = await catalogFor(project);
-    const access = getEffectiveProjectAccess(user, project);
+    const access = getEffectiveProjectAccess(freshUser, project);
     const minSegmentationRaters = normalizeMinSegmentationRaters(project.minSegmentationRaters);
     if (!access.hasAccess) {
       return { minSegmentationRaters, classes, users: [], images: [] };
@@ -164,8 +167,10 @@ async function getImageReviewDetail(user, imageId, options = {}) {
     if (hasPendingRecovery(initial._id)) {
       await reconcileInterruptedApprovals({ imageId: initial._id, minAgeMs: 0, cleanupKeysFn: cleanupUploadedKeys });
     }
-    const image = await reviewImage(user, initial._id, options.onActivityImage);
-    const project = await projectAccess(user, image.projectId);
+    const freshUser = await requireFreshUser(user);
+    requireReviewer(freshUser);
+    const image = await reviewImage(freshUser, initial._id, options.onActivityImage);
+    const project = await projectAccess(freshUser, image.projectId);
     const classes = await catalogFor(project);
     const [rawAnnotations, fmDocs] = await Promise.all([
       Segmentation.find({ imageId: image._id })
@@ -277,12 +282,15 @@ async function applyChangesRequestedDecision({
 
   let saved;
   try {
+    const commitUser = await requireFreshUser(user);
+    await reviewImage(commitUser, image._id, onActivityImage);
     saved = await Image.updateOne(
       { _id: image._id, deletionPending: { $ne: true }, ...reviewGuard },
       { $set: changes },
       { runValidators: true }
     );
   } catch (err) {
+    if (err.status === 403 || err.status === 401) throw err;
     markImageNeedsRecovery(image._id);
     const live = (await reviewImage(user, image._id, onActivityImage)).segmentationReview;
     if (
@@ -348,8 +356,10 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
     if (hasPendingRecovery(initial._id)) {
       await reconcileInterruptedApprovals({ imageId: initial._id, minAgeMs: 0, cleanupKeysFn: cleanupUploadedKeys });
     }
-    const image = await reviewImage(user, initial._id, options.onActivityImage);
-    const project = await projectAccess(user, image.projectId);
+    const freshUser = await requireFreshUser(user);
+    requireReviewer(freshUser);
+    const image = await reviewImage(freshUser, initial._id, options.onActivityImage);
+    const project = await projectAccess(freshUser, image.projectId);
     const classes = await catalogFor(project);
     const { completed, selected } = await loadSelectedCompletedAnnotations(image._id, raterIds);
     const current = reviewFor(image.segmentationReview, completed);
@@ -365,7 +375,7 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
 
     if (status === 'changes_requested') {
       return applyChangesRequestedDecision({
-        user,
+        user: freshUser,
         image,
         status,
         note,
@@ -457,8 +467,8 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
       stagingDoc = (await FinalMask.create({
         imageId: image._id,
         projectId: project._id,
-        reviewerId: user.userId,
-        reviewerName: user.username,
+        reviewerId: freshUser.userId,
+        reviewerName: freshUser.username,
         status: 'staging',
         sourceType,
         sourceRaterIds: selected.map((item) => item.userId),
@@ -501,13 +511,17 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
         fail(409, 'Bản gán nhãn hoặc quyết định đã thay đổi trong lúc xử lý. Hãy tải lại trước khi duyệt.');
       }
 
+      // Re-verify latest DB permissions after async rendering/MinIO upload before committing approval.
+      const commitUser = await requireFreshUser(freshUser);
+      await reviewImage(commitUser, image._id, options.onActivityImage);
+
       const decision = {
         status: 'approved',
         note: note.trim(),
         snapshot,
         raters,
-        reviewerId: user.userId,
-        reviewerName: user.username,
+        reviewerId: commitUser.userId,
+        reviewerName: commitUser.username,
         reviewedAt,
         version: version + 1,
         finalMaskId: stagingDoc._id,
@@ -559,7 +573,7 @@ async function submitReviewDecision(user, imageId, body, options = {}) {
       if (recovery.recoveredCommit) {
         const postSummaries = await resolveSegmentationSummaries(Segmentation, { imageId: image._id });
         const postCompleted = filterCompletedAnnotations(postSummaries);
-        const liveImg = await reviewImage(user, image._id, options.onActivityImage);
+        const liveImg = await reviewImage(freshUser, image._id, options.onActivityImage);
         return {
           ...reviewFor(liveImg.segmentationReview, postCompleted),
           finalMask: serializeFinalMaskSummary(recovery.recoveredCommit)

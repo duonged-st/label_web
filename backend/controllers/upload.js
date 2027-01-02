@@ -169,9 +169,12 @@ router.post('/upload', verifyAdmin, handleMulterUpload(upload.array('images')), 
     if (!projectId) {
       return res.status(400).json({ message: 'Vui lòng chọn danh mục!' });
     }
-    const project = await Project.findById(projectId);
+    const project = await Project.findById(projectId).select('+splitPending');
     if (!project) {
       return res.status(404).json({ message: 'Không tìm thấy dự án!' });
+    }
+    if (project.splitPending) {
+      return res.status(409).json({ message: 'Cần lưu lại cấu hình chia phần trước khi tải thêm ảnh.' });
     }
 
     await ensureOriginalBucket();
@@ -201,8 +204,11 @@ router.post('/upload', verifyAdmin, handleMulterUpload(upload.array('images')), 
     // Bước 2: Lưu vào DB — nếu lỗi ở đây sẽ rollback MinIO
     try {
       await withProjectWriteLock(projectId, async () => {
-        const currentProject = await Project.findById(projectId);
+        const currentProject = await Project.findById(projectId).select('+splitPending');
         if (!currentProject) throw new Error('Dự án đã bị xóa trong lúc tải ảnh.');
+        if (currentProject.splitPending) {
+          throw Object.assign(new Error('Cần lưu lại cấu hình chia phần trước khi tải thêm ảnh.'), { status: 409 });
+        }
         // Preserve the current assignments of images uploaded before partId existed.
         await ensureProjectImageParts(currentProject);
         const existingImages = await Image.find({ projectId }).select('partId').lean();
@@ -214,6 +220,9 @@ router.post('/upload', verifyAdmin, handleMulterUpload(upload.array('images')), 
     } catch (dbError) {
       console.error('Lỗi lưu DB sau khi upload MinIO, đang rollback...', dbError.message);
       await rollbackDatabaseInsert(imageDocs);
+      if (dbError.status) {
+        return res.status(dbError.status).json({ message: dbError.message });
+      }
       throw dbError;
     }
 

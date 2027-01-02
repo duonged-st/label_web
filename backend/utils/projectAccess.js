@@ -44,12 +44,15 @@ const getAccessibleProjectIds = (user) => {
   return Array.from(ids).filter(Boolean);
 };
 
+const SPLIT_PENDING_MESSAGE = 'Dự án đang chia lại dữ liệu, tạm thời không thể truy cập. Vui lòng chờ Admin hoàn tất.';
+
 const isProjectObject = (value) => Boolean(
   value && typeof value === 'object' && value._id !== undefined &&
   (
     'splitRatios' in value ||
     'splitPercent' in value ||
     'imagesPerPart' in value ||
+    'evenPartCount' in value ||
     'partSequence' in value ||
     'splitPending' in value
   )
@@ -59,6 +62,11 @@ const isSinglePartProject = (project) => {
   if (!project || project.splitPending) return false;
   const imagesPerPart = Number(project.imagesPerPart);
   if (Number.isInteger(imagesPerPart) && imagesPerPart > 0) return false;
+  const evenPartCount = Number(project.evenPartCount);
+  if (Number.isInteger(evenPartCount) && evenPartCount > 1) return false;
+  if (Number.isInteger(evenPartCount) && evenPartCount === 1) {
+    return Number(project.partSequence || 0) <= 1;
+  }
   const ratios = normalizeSplitRatios(project.splitRatios, project.splitPercent);
   return ratios.length === 1 && ratios[0] === 100 && Number(project.partSequence || 0) <= 1;
 };
@@ -75,6 +83,10 @@ const getEffectiveProjectAccess = (user, projectOrId) => {
 
   if (normalizeRole(user.role) === 'admin') {
     return { hasAccess: true, allParts: true, partIds: [], source: 'admin' };
+  }
+
+  if (project && project.splitPending) {
+    return { hasAccess: false, allParts: false, partIds: [], source: 'split_pending' };
   }
 
   const permissionEntry = getProjectPermissionEntry(user, projectId);
@@ -142,7 +154,7 @@ const normalizeSplitRatios = (splitRatios, splitPercent = 100) => {
   return rest > 0 && rest % 10 === 0 ? [percentage, rest] : [100];
 };
 
-const buildProjectParts = (totalImages, splitRatios = [], splitPercent = 100, imagesPerPart = null) => {
+const buildProjectParts = (totalImages, splitRatios = [], splitPercent = 100, imagesPerPart = null, evenPartCount = null) => {
   if (totalImages <= 0) {
     return [];
   }
@@ -167,6 +179,28 @@ const buildProjectParts = (totalImages, splitRatios = [], splitPercent = 100, im
         order: index
       });
 
+      startIndex = endIndex;
+    }
+    return parts;
+  }
+
+  // If evenPartCount is specified, distribute evenly with at most 1 image difference.
+  const parsedEvenParts = Number(evenPartCount);
+  if (Number.isInteger(parsedEvenParts) && parsedEvenParts > 0) {
+    const numParts = Math.min(totalImages, parsedEvenParts);
+    const baseSize = Math.floor(totalImages / numParts);
+    const remainder = totalImages % numParts;
+    for (let index = 0; index < numParts; index++) {
+      const size = baseSize + (index < remainder ? 1 : 0);
+      const endIndex = startIndex + size;
+      parts.push({
+        partId: String(index + 1),
+        name: `Phần ${index + 1}`,
+        startIndex,
+        endIndex,
+        percentage: Math.round((size / totalImages) * 100),
+        order: index
+      });
       startIndex = endIndex;
     }
     return parts;
@@ -197,7 +231,7 @@ const buildProjectParts = (totalImages, splitRatios = [], splitPercent = 100, im
   return parts;
 };
 
-const getImagePartMap = (images, splitRatios = [], splitPercent = 100, imagesPerPart = null) => {
+const getImagePartMap = (images, splitRatios = [], splitPercent = 100, imagesPerPart = null, evenPartCount = null) => {
   const sortedImages = [...images].sort((left, right) => {
     const leftDate = new Date(left.uploadDate || left.createdAt || 0).getTime();
     const rightDate = new Date(right.uploadDate || right.createdAt || 0).getTime();
@@ -205,7 +239,7 @@ const getImagePartMap = (images, splitRatios = [], splitPercent = 100, imagesPer
     return String(left._id).localeCompare(String(right._id));
   });
 
-  const spans = buildProjectParts(sortedImages.length, splitRatios, splitPercent, imagesPerPart);
+  const spans = buildProjectParts(sortedImages.length, splitRatios, splitPercent, imagesPerPart, evenPartCount);
   const map = new Map();
 
   spans.forEach((span) => {
@@ -218,11 +252,11 @@ const getImagePartMap = (images, splitRatios = [], splitPercent = 100, imagesPer
   return { sortedImages, spans, map };
 };
 
-const getProjectPartIds = (images, splitRatios = [], splitPercent = 100, imagesPerPart = null) => {
+const getProjectPartIds = (images, splitRatios = [], splitPercent = 100, imagesPerPart = null, evenPartCount = null) => {
   const hasSavedParts = images.some((image) => image.partId);
-  const ids = new Set(imagesPerPart && hasSavedParts
+  const ids = new Set((imagesPerPart || evenPartCount) && hasSavedParts
     ? []
-    : buildProjectParts(images.length, splitRatios, splitPercent, imagesPerPart).map((part) => part.partId));
+    : buildProjectParts(images.length, splitRatios, splitPercent, imagesPerPart, evenPartCount).map((part) => part.partId));
   images.forEach((image) => {
     if (image.partId) ids.add(String(image.partId));
   });
@@ -240,6 +274,7 @@ const assignNewImagePartIds = (project, images, count) => {
 
   const assigned = [];
   const imagesPerPart = Number(project.imagesPerPart);
+  const evenPartCount = Number(project.evenPartCount);
   let lastPartNumber = Math.max(
     Number(project.partSequence) || 0,
     ...[...counts.keys()].map(Number),
@@ -255,6 +290,19 @@ const assignNewImagePartIds = (project, images, count) => {
         lastPartNumber += 1;
       }
       partId = String(lastPartNumber);
+    } else if (Number.isInteger(evenPartCount) && evenPartCount > 0) {
+      // Keep existing image partIds intact; place new images into the least-populated part.
+      let bestCount = Infinity;
+      let bestPart = 1;
+      for (let p = 1; p <= evenPartCount; p++) {
+        const currentCount = counts.get(String(p)) || 0;
+        if (currentCount < bestCount) {
+          bestCount = currentCount;
+          bestPart = p;
+        }
+      }
+      partId = String(bestPart);
+      lastPartNumber = Math.max(lastPartNumber, bestPart);
     } else {
       const ratios = normalizeSplitRatios(project.splitRatios, project.splitPercent);
       const nextTotal = images.length + index + 1;
@@ -278,6 +326,7 @@ const assignNewImagePartIds = (project, images, count) => {
 };
 
 module.exports = {
+  SPLIT_PENDING_MESSAGE,
   normalizeRole,
   normalizeId,
   isSinglePartProject,

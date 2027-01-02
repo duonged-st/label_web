@@ -13,6 +13,7 @@ const {
 } = require('../../utils/finalMaskRecovery');
 const {
   fail,
+  requireFreshUser,
   requireReviewer,
   projectAccess,
   reviewImage,
@@ -81,9 +82,11 @@ async function getFinalMaskEditableState(user, imageId, query = {}, options = {}
   requireReviewer(user);
   const initial = await reviewImage(user, imageId, options.onActivityImage);
   if (hasPendingRecovery(initial._id)) {
-    await withProjectWriteLock(initial.projectId, () =>
-      reconcileInterruptedApprovals({ imageId: initial._id })
-    );
+    await withProjectWriteLock(initial.projectId, async () => {
+      await reconcileInterruptedApprovals({ imageId: initial._id });
+      const freshUser = await requireFreshUser(user);
+      await reviewImage(freshUser, initial._id, options.onActivityImage);
+    });
   }
   const mode = String(query.mode || 'latest').toLowerCase();
   const versionParam = query.version !== undefined ? Number(query.version) : null;
@@ -225,8 +228,10 @@ async function saveFinalMaskDraft(user, imageId, body, options = {}) {
     if (hasPendingRecovery(initial._id)) {
       await reconcileInterruptedApprovals({ imageId: initial._id, minAgeMs: 0, cleanupKeysFn: cleanupUploadedKeys });
     }
-    const image = await reviewImage(user, initial._id, options.onActivityImage);
-    const project = await projectAccess(user, image.projectId);
+    const freshUser = await requireFreshUser(user);
+    requireReviewer(freshUser);
+    const image = await reviewImage(freshUser, initial._id, options.onActivityImage);
+    const project = await projectAccess(freshUser, image.projectId);
     const classes = await catalogFor(project);
     const { completed, selected } = await loadSelectedCompletedAnnotations(
       image._id,
@@ -289,14 +294,18 @@ async function saveFinalMaskDraft(user, imageId, body, options = {}) {
         uploadedKeys
       });
 
+      // Re-verify latest DB permissions after async rendering/MinIO upload before writing draft.
+      const commitUser = await requireFreshUser(freshUser);
+      await reviewImage(commitUser, image._id, options.onActivityImage);
+
       const prevDraftDocs = await FinalMask.find({ imageId: image._id, status: 'draft' }).select('_id').lean();
       const prevDraftIds = prevDraftDocs.map((d) => d._id);
 
       stagingDoc = (await FinalMask.create({
         imageId: image._id,
         projectId: project._id,
-        reviewerId: user.userId,
-        reviewerName: user.username,
+        reviewerId: commitUser.userId,
+        reviewerName: commitUser.username,
         status: 'staging',
         commitMeta: { operation: 'draft', previousDraftIds: prevDraftIds },
         sourceType,

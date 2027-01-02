@@ -18,6 +18,7 @@ const { resolveSegmentationSummaries } = require('../utils/legacySegmentationCac
 const { resolveAnnotationState } = require('../utils/segmentationState');
 const { resolveTaskTypesForProjects } = require('../utils/projectTaskTypes');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
+const { loadFreshUser } = require('../utils/freshUser');
 const { coversImages, progressFor, transition, fail } = require('../utils/jobWorkflow');
 
 const router = express.Router();
@@ -43,7 +44,7 @@ const respond = handler => async (req, res) => {
   }
 };
 
-const PROJECT_ACCESS_SELECT = '_id splitRatios splitPercent imagesPerPart partSequence +splitPending';
+const PROJECT_ACCESS_SELECT = '_id splitRatios splitPercent imagesPerPart evenPartCount partSequence +splitPending';
 
 async function resolveLegacyPartIdsForImages(images, projectsById) {
   const legacyProjectIds = new Set();
@@ -74,7 +75,7 @@ router.get('/workspace', respond(async ({ user, query }) => {
   const admin = normalizeRole(user.role) === 'admin';
   const projectScope = admin ? {} : { _id: { $in: getAccessibleProjectIds(user) } };
   const rawProjects = await Project.find(projectScope)
-    .select('name description labels taskTypes splitRatios splitPercent imagesPerPart partSequence +splitPending')
+    .select('name description labels taskTypes splitRatios splitPercent imagesPerPart evenPartCount partSequence +splitPending')
     .sort({ createdAt: -1 })
     .lean();
 
@@ -260,10 +261,12 @@ router.patch('/jobs/:id', respond(async req => {
   if (!job) fail(404, 'Không tìm thấy công việc.');
   if (job.version !== version) fail(409, 'Công việc đã thay đổi. Vui lòng tải lại.');
   return withProjectWriteLock(job.projectId, async () => {
-    const [detail] = await describeJobs([job], req.user);
+    const freshUser = await loadFreshUser(req.user);
+    if (!freshUser) fail(403, 'Tài khoản không còn tồn tại.');
+    const [detail] = await describeJobs([job], freshUser);
     if (!detail) fail(403, 'Bạn không có quyền xem công việc này.');
     if (detail.blocked && action !== 'cancel') fail(409, 'Ảnh hoặc quyền đã thay đổi. Hãy liên hệ quản trị viên.');
-    const changes = transition(job, req.user, action, note, detail.progress);
+    const changes = transition(job, freshUser, action, note, detail.progress);
     const saved = await AnnotationJob.findOneAndUpdate(
       { _id: job._id, version, status: job.status }, { $set: changes, $inc: { version: 1 } }, { new: true }
     );

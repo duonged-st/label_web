@@ -34,14 +34,14 @@ const ensureProjectImageParts = async (project) => {
   const missing = await Image.exists({ projectId: project._id, partId: null });
   if (!missing) return;
   const images = await Image.find({ projectId: project._id }).select(imageFields).lean();
-  const { map } = getImagePartMap(images, project.splitRatios, project.splitPercent, project.imagesPerPart);
+  const { map } = getImagePartMap(images, project.splitRatios, project.splitPercent, project.imagesPerPart, project.evenPartCount);
   const lastPartNumber = await writeAssignments(images, map, true);
   await Project.updateOne({ _id: project._id }, { $max: { partSequence: lastPartNumber } });
 };
 
 const planProjectImageParts = (images, project) => {
   const withoutSavedParts = images.map((image) => ({ ...image, partId: null }));
-  const { map } = getImagePartMap(withoutSavedParts, project.splitRatios, project.splitPercent, project.imagesPerPart);
+  const { map } = getImagePartMap(withoutSavedParts, project.splitRatios, project.splitPercent, project.imagesPerPart, project.evenPartCount);
   const changed = images.filter((image) => String(image.partId) !== map.get(String(image._id)).partId);
   return { map, changed };
 };
@@ -72,7 +72,7 @@ const resolveProjectImagePartIds = async (project, candidateImages = null) => {
   }
 
   const allProjectImages = await Image.find({ projectId: project._id }).select(imageFields).lean();
-  const { map } = getImagePartMap(allProjectImages, project.splitRatios, project.splitPercent, project.imagesPerPart);
+  const { map } = getImagePartMap(allProjectImages, project.splitRatios, project.splitPercent, project.imagesPerPart, project.evenPartCount);
   for (const image of allProjectImages) {
     const id = normalizeId(image._id);
     const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
@@ -88,7 +88,7 @@ const getProjectValidPartIds = (project, images) => {
 
   const hasMissingPart = list.some((image) => !image?.partId);
   if (hasMissingPart) {
-    const { map } = getImagePartMap(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+    const { map } = getImagePartMap(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart, project?.evenPartCount);
     const ids = new Set();
     for (const image of list) {
       const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
@@ -98,7 +98,7 @@ const getProjectValidPartIds = (project, images) => {
     return sorted.length > 0 ? sorted : ['1'];
   }
 
-  const partIds = getProjectPartIds(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+  const partIds = getProjectPartIds(list, project?.splitRatios, project?.splitPercent, project?.imagesPerPart, project?.evenPartCount);
   return partIds.length > 0 ? partIds : ['1'];
 };
 
@@ -136,7 +136,7 @@ const computeProjectPartCounts = (project, images) => {
   const counts = {};
   if (!Array.isArray(images) || images.length === 0) return counts;
 
-  const { map } = getImagePartMap(images, project?.splitRatios, project?.splitPercent, project?.imagesPerPart);
+  const { map } = getImagePartMap(images, project?.splitRatios, project?.splitPercent, project?.imagesPerPart, project?.evenPartCount);
   for (const image of images) {
     const partId = image?.partId ? String(image.partId) : String(map.get(String(image._id))?.partId || '');
     if (!partId) continue;

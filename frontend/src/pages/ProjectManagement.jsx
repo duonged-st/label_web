@@ -65,10 +65,15 @@ export default function ProjectManagement() {
               onChangeSplitMode={state.setSplitMode}
               imagesPerPart={state.imagesPerPart}
               onChangeImagesPerPart={state.handleChangeImageCountMode}
+              evenPartCount={state.evenPartCount}
+              onChangeEvenPartCount={state.handleChangeEvenPartCount}
               splitRatiosDraft={state.splitRatiosDraft}
               ratiosAreValid={state.ratiosAreValid}
               previewParts={state.previewParts}
+              savedParts={state.savedParts}
               splitHasEmptyParts={state.splitHasEmptyParts}
+              isSplitConfigChanged={state.isSplitConfigChanged}
+              savedDiffersFromPreview={state.savedDiffersFromPreview}
               isLoading={state.isLoading}
               isSavingSplit={state.isSavingSplit}
               isSavingAccess={state.isSavingAccess}

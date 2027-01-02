@@ -7,7 +7,7 @@ const { reviewFor } = require('../../utils/segmentationReview');
 const { filterCompletedAnnotations } = require('../../utils/segmentationState');
 const { resolveSegmentationSummaries } = require('../../utils/legacySegmentationCache');
 const { hasPendingRecovery, reconcileInterruptedApprovals } = require('../../utils/finalMaskRecovery');
-const { fail, requireReviewer, reviewImage } = require('./access');
+const { fail, requireFreshUser, requireReviewer, reviewImage } = require('./access');
 const { getBufferFromFinalMaskBucket, cleanupUploadedKeys } = require('./storage');
 
 function safeBaseFilename(filename) {
@@ -29,89 +29,91 @@ function buildExportHeaders(contentType, filename, finalMask) {
 
 async function resolveApprovedFinalMaskForExport(user, imageId, requestedVersionRaw, options = {}) {
   const initial = await reviewImage(user, imageId, options.onActivityImage);
-  if (hasPendingRecovery(initial._id)) {
-    await withProjectWriteLock(initial.projectId, () =>
-      reconcileInterruptedApprovals({ imageId: initial._id, minAgeMs: 0, cleanupKeysFn: cleanupUploadedKeys })
-    );
-  }
-
-  const image = await reviewImage(user, initial._id, options.onActivityImage);
-  const project = await Project.findById(image.projectId).select('_id name labels segmentationClasses').lean();
-  if (!project) fail(404, 'Không tìm thấy dataset.');
-
-  const summaries = await resolveSegmentationSummaries(Segmentation, { imageId: image._id });
-  const completed = filterCompletedAnnotations(summaries);
-  const current = reviewFor(image.segmentationReview, completed);
-
-  if (current.status !== 'approved') {
-    fail(
-      409,
-      'Ảnh chưa được duyệt hoặc annotation nguồn đã thay đổi sau lần duyệt gần nhất. Không thể xuất bản đã duyệt.',
-      { code: 'NOT_CURRENTLY_APPROVED' }
-    );
-  }
-
-  const activeVersion = image.segmentationReview?.finalMaskVersion;
-  const activeFinalMaskId = image.segmentationReview?.finalMaskId;
-  if (!activeVersion && !activeFinalMaskId) {
-    fail(
-      409,
-      'Ảnh được duyệt trước khi hệ thống lưu Final Mask độc lập. Vui lòng duyệt lại (hoặc chỉnh sửa và duyệt) để tạo Final Mask chính thức.',
-      { code: 'LEGACY_APPROVAL_NO_FINAL_MASK' }
-    );
-  }
-
-  let requestedVersion = null;
-  if (requestedVersionRaw !== undefined && requestedVersionRaw !== '') {
-    requestedVersion = Number(requestedVersionRaw);
-    if (!Number.isInteger(requestedVersion) || requestedVersion < 1) {
-      fail(400, 'Tham số version không hợp lệ.');
+  return withProjectWriteLock(initial.projectId, async () => {
+    if (hasPendingRecovery(initial._id)) {
+      await reconcileInterruptedApprovals({ imageId: initial._id, minAgeMs: 0, cleanupKeysFn: cleanupUploadedKeys });
     }
-  }
 
-  let finalMask = activeFinalMaskId
-    ? await FinalMask.findOne({ _id: activeFinalMaskId, imageId: image._id }).lean()
-    : await FinalMask.findOne({ imageId: image._id, version: activeVersion }).lean();
+    const freshUser = await requireFreshUser(user);
+    requireReviewer(freshUser);
+    const image = await reviewImage(freshUser, initial._id, options.onActivityImage);
+    const project = await Project.findById(image.projectId).select('_id name labels segmentationClasses +splitPending').lean();
+    if (!project) fail(404, 'Không tìm thấy dataset.');
 
-  if (finalMask && finalMask.status === 'staging') {
-    const prevId = finalMask.commitMeta?.previousApprovedId;
-    if (prevId && (!requestedVersion || requestedVersion !== finalMask.version)) {
-      const prevApproved = await FinalMask.findOne({
-        _id: prevId,
-        imageId: image._id,
-        status: 'approved',
-        annotationSnapshot: current.snapshot
-      }).lean();
-      if (prevApproved) {
-        finalMask = prevApproved;
+    const summaries = await resolveSegmentationSummaries(Segmentation, { imageId: image._id });
+    const completed = filterCompletedAnnotations(summaries);
+    const current = reviewFor(image.segmentationReview, completed);
+
+    if (current.status !== 'approved') {
+      fail(
+        409,
+        'Ảnh chưa được duyệt hoặc annotation nguồn đã thay đổi sau lần duyệt gần nhất. Không thể xuất bản đã duyệt.',
+        { code: 'NOT_CURRENTLY_APPROVED' }
+      );
+    }
+
+    const activeVersion = image.segmentationReview?.finalMaskVersion;
+    const activeFinalMaskId = image.segmentationReview?.finalMaskId;
+    if (!activeVersion && !activeFinalMaskId) {
+      fail(
+        409,
+        'Ảnh được duyệt trước khi hệ thống lưu Final Mask độc lập. Vui lòng duyệt lại (hoặc chỉnh sửa và duyệt) để tạo Final Mask chính thức.',
+        { code: 'LEGACY_APPROVAL_NO_FINAL_MASK' }
+      );
+    }
+
+    let requestedVersion = null;
+    if (requestedVersionRaw !== undefined && requestedVersionRaw !== '') {
+      requestedVersion = Number(requestedVersionRaw);
+      if (!Number.isInteger(requestedVersion) || requestedVersion < 1) {
+        fail(400, 'Tham số version không hợp lệ.');
       }
     }
-  }
 
-  if (!finalMask || finalMask.status !== 'approved' || finalMask.annotationSnapshot !== current.snapshot) {
+    let finalMask = activeFinalMaskId
+      ? await FinalMask.findOne({ _id: activeFinalMaskId, imageId: image._id }).lean()
+      : await FinalMask.findOne({ imageId: image._id, version: activeVersion }).lean();
+
     if (finalMask && finalMask.status === 'staging') {
-      fail(409, 'Thao tác duyệt mới đang được cập nhật. Vui lòng thử xuất lại sau giây lát.', {
-        code: 'FINAL_MASK_IN_TRANSITION'
+      const prevId = finalMask.commitMeta?.previousApprovedId;
+      if (prevId && (!requestedVersion || requestedVersion !== finalMask.version)) {
+        const prevApproved = await FinalMask.findOne({
+          _id: prevId,
+          imageId: image._id,
+          status: 'approved',
+          annotationSnapshot: current.snapshot
+        }).lean();
+        if (prevApproved) {
+          finalMask = prevApproved;
+        }
+      }
+    }
+
+    if (!finalMask || finalMask.status !== 'approved' || finalMask.annotationSnapshot !== current.snapshot) {
+      if (finalMask && finalMask.status === 'staging') {
+        fail(409, 'Thao tác duyệt mới đang được cập nhật. Vui lòng thử xuất lại sau giây lát.', {
+          code: 'FINAL_MASK_IN_TRANSITION'
+        });
+      }
+      fail(409, 'Không tìm thấy Final Mask khớp với phiên bản duyệt hiện hành. Hãy tải lại và duyệt lại.', {
+        code: 'FINAL_MASK_MISMATCH'
       });
     }
-    fail(409, 'Không tìm thấy Final Mask khớp với phiên bản duyệt hiện hành. Hãy tải lại và duyệt lại.', {
-      code: 'FINAL_MASK_MISMATCH'
-    });
-  }
 
-  if (requestedVersion !== null && requestedVersion !== finalMask.version) {
-    fail(
-      409,
-      `Phiên bản Final Mask v${requestedVersion} đã bị thay thế bởi phiên bản v${finalMask.version}. Hãy tải lại dữ liệu trước khi xuất đồng bộ PNG và JSON.`,
-      {
-        code: 'VERSION_SUPERSEDED',
-        requestedVersion,
-        currentVersion: finalMask.version
-      }
-    );
-  }
+    if (requestedVersion !== null && requestedVersion !== finalMask.version) {
+      fail(
+        409,
+        `Phiên bản Final Mask v${requestedVersion} đã bị thay thế bởi phiên bản v${finalMask.version}. Hãy tải lại dữ liệu trước khi xuất đồng bộ PNG và JSON.`,
+        {
+          code: 'VERSION_SUPERSEDED',
+          requestedVersion,
+          currentVersion: finalMask.version
+        }
+      );
+    }
 
-  return { image, project, finalMask, current };
+    return { image, project, finalMask, current };
+  });
 }
 
 async function exportApprovedFinalMaskPng(user, imageId, requestedVersionRaw, options = {}) {

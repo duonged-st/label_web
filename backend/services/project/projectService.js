@@ -76,7 +76,7 @@ async function listProjects(user) {
     ? {}
     : { _id: { $in: getAccessibleProjectIds(user) } };
 
-  const projects = await projectRepository.listProjectsByQuery(query, role === 'admin' ? null : '+splitPending');
+  const projects = await projectRepository.listProjectsByQuery(query, '+splitPending');
   const taskTypesMap = await resolveTaskTypesForProjects(projects);
   if (role === 'admin') {
     const projectIds = projects.map((project) => project._id);
@@ -119,6 +119,7 @@ async function listProjects(user) {
       const counts = countsByProject.get(pid) || {};
       return {
         ...project.toObject(),
+        splitPending: Boolean(project.splitPending),
         taskTypes: taskTypesMap.get(pid) || ['classification'],
         minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters),
         imageCount: Object.values(counts).reduce((total, count) => total + count, 0),
@@ -128,14 +129,16 @@ async function listProjects(user) {
   }
 
   return projects
-    .filter((project) => getEffectiveProjectAccess(user, project).hasAccess)
-    .map((project) => {
+    .map((project) => ({ project, access: getEffectiveProjectAccess(user, project) }))
+    .filter(({ access }) => access.hasAccess)
+    .map(({ project, access }) => {
       const plain = project.toObject();
       delete plain.splitPending;
       return {
         ...plain,
         taskTypes: taskTypesMap.get(normalizeId(project._id)) || ['classification'],
-        minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters)
+        minSegmentationRaters: normalizeMinSegmentationRaters(project.minSegmentationRaters),
+        accessiblePartIds: [...access.partIds].sort((a, b) => Number(a) - Number(b))
       };
     });
 }
@@ -146,6 +149,7 @@ const buildProjectRollbackPatch = (currentDoc, nextBody) => {
     'splitPercent',
     'splitRatios',
     'imagesPerPart',
+    'evenPartCount',
     'partSequence',
     ...Object.keys(nextBody || {})
   ]);
@@ -211,7 +215,9 @@ async function updateProject(projectId, body) {
       assertSplitFeasible(imagesCount, nextBody, currentProject);
       const expectedParts = nextEffectiveSplit.mode === 'imageCount'
         ? Math.ceil(imagesCount / nextEffectiveSplit.imagesPerPart)
-        : nextEffectiveSplit.splitRatios.length;
+        : nextEffectiveSplit.mode === 'evenParts'
+          ? nextEffectiveSplit.evenPartCount
+          : nextEffectiveSplit.splitRatios.length;
       // Incremental uploads keep their existing parts. Only recompute on a new
       // split, an interrupted write, or a legacy split that never created all parts.
       if (currentProject.splitPending || (currentProject.partSequence ?? 0) < expectedParts ||
@@ -381,7 +387,8 @@ async function updateProjectAccess(projectId, { userId, partIds }) {
       images,
       project.splitRatios || [],
       project.splitPercent || 100,
-      project.imagesPerPart || null
+      project.imagesPerPart || null,
+      project.evenPartCount || null
     );
     const normalizedPartIds = Array.isArray(partIds)
       ? Array.from(new Set(partIds.map((partId) => String(partId))))

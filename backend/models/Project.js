@@ -12,6 +12,7 @@ const projectSchema = new mongoose.Schema({
   splitPercent: { type: Number, default: 100, min: 10, max: 100 },
   splitRatios: [{ type: Number }],
   imagesPerPart: { type: Number, default: null },
+  evenPartCount: { type: Number, default: null },
   minSegmentationRaters: { type: Number, default: 1, min: 1, max: 50 },
   partSequence: { type: Number, default: 0 },
   splitPending: { type: Boolean, select: false },

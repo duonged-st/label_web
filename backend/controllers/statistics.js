@@ -68,7 +68,7 @@ router.get('/statistics/segmentation', verifyAdmin, async (req, res) => {
 
 router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
   try {
-    const projects = await Project.find().select('_id name taskTypes splitRatios splitPercent imagesPerPart partSequence +splitPending').sort({ createdAt: -1 }).lean();
+    const projects = await Project.find().select('_id name taskTypes splitRatios splitPercent imagesPerPart evenPartCount partSequence +splitPending').sort({ createdAt: -1 }).lean();
     const taskTypesMap = await resolveTaskTypesForProjects(projects);
     const projectIds = projects.map((project) => project._id);
     const validProjectIds = new Set(projectIds.map(normalizeId));
@@ -92,7 +92,7 @@ router.get('/statistics/dashboard', verifyAdmin, async (req, res) => {
     projects.forEach((project) => {
       const projectId = normalizeId(project._id);
       const projectImages = imagesByProject.get(projectId) || [];
-      const { map: imagePartMap } = getImagePartMap(projectImages, project.splitRatios || [], project.splitPercent || 100, project.imagesPerPart || null);
+      const { map: imagePartMap } = getImagePartMap(projectImages, project.splitRatios || [], project.splitPercent || 100, project.imagesPerPart || null, project.evenPartCount || null);
       const partCounts = {};
 
       projectImages.forEach((imageDoc) => {

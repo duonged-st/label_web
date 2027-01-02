@@ -80,10 +80,16 @@ export default function ProjectAccessPanel({
               <div className="text-gray-600">{formatPermissionSummary(selectedUser, selectedProject, savedParts)}</div>
             </div>
 
+            {selectedProject.splitPending && (
+              <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                Cần lưu lại cấu hình chia phần ở mục trên trước khi cấp hoặc cập nhật quyền người dùng.
+              </div>
+            )}
+
             <div className="flex justify-end">
               <button
                 onClick={onSaveAccess}
-                disabled={isSavingAccess || isSavingSplit || !savedParts.length}
+                disabled={isSavingAccess || isSavingSplit || !savedParts.length || Boolean(selectedProject.splitPending)}
                 className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 disabled:opacity-50"
               >
                 {isSavingAccess ? 'Đang lưu...' : 'Lưu quyền user'}

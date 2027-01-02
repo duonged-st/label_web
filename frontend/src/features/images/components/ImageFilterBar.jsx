@@ -12,6 +12,9 @@ export default function ImageFilterBar({
   onStatusChange,
   filterCategory,
   onCategoryChange,
+  filterPart = 'all',
+  onPartChange,
+  partOptions = [],
   filterLabel,
   onLabelChange,
   projects,
@@ -130,6 +133,20 @@ export default function ImageFilterBar({
           ))}
         </select>
         {selectedProject && <ProjectTaskBadges project={selectedProject} />}
+
+        {filterCategory !== 'all' && partOptions.length > 0 && (
+          <select
+            aria-label="Lọc theo phần ảnh"
+            value={filterPart}
+            onChange={(e) => onPartChange?.(e.target.value)}
+            className="px-3 py-2 border border-gray-300 rounded outline-none text-sm bg-white max-w-xs"
+          >
+            <option value="all">Tất cả phần</option>
+            {partOptions.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        )}
 
         <select
           aria-label="Lọc theo nhãn"

@@ -18,6 +18,15 @@ function renderProjectPartSummary(project) {
     );
   }
 
+  if (project.evenPartCount && Number(project.evenPartCount) > 0) {
+    const partCount = Object.keys(project.partCounts || {}).length || Number(project.evenPartCount);
+    return (
+      <span className="text-xs text-gray-500">
+        {partCount} phần • chia đều
+      </span>
+    );
+  }
+
   const ratios = normalizeRatiosFromProject(project);
 
   return (
@@ -122,6 +131,11 @@ export default function ProjectListPanel({
                   <div className="flex flex-wrap items-center gap-2 mb-1">
                     <div className="font-bold text-gray-800 dark:text-gray-100">{dataset.name}</div>
                     <ProjectTaskBadges project={dataset} />
+                    {dataset.splitPending && (
+                      <span className="px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700 border border-red-200">
+                        Chờ chia lại
+                      </span>
+                    )}
                   </div>
                   <Link
                     className="text-xs text-blue-600 dark:text-blue-400 hover:underline"

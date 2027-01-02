@@ -461,3 +461,144 @@ test('ProjectManagement filters and updates taskTypes and Labeling keeps direct 
   await expect(page.getByRole('tab', { name: /Segmentation/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('status').filter({ hasText: 'không bật thẻ' })).toBeVisible();
 });
+
+test('ImageManagement filters images by part when a project is selected and resets on project switch', async ({ page }) => {
+  await seedAdminAuth(page);
+  const requestedQueries = [];
+  const allImages = [
+    { _id: 'i1', filename: 'part1_a.png', projectId: { _id: 'p-split', name: 'Split Study' }, partId: '1' },
+    { _id: 'i2', filename: 'part2_b.png', projectId: { _id: 'p-split', name: 'Split Study' }, partId: '2' },
+    { _id: 'i3', filename: 'other_c.png', projectId: { _id: 'p-other', name: 'Other Study' }, partId: '1' }
+  ];
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/file')) {
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#888"/></svg>'
+      });
+    }
+    if (url.pathname === '/api/projects') {
+      return route.fulfill({
+        json: [
+          { _id: 'p-split', name: 'Split Study', labels: ['A'], splitRatios: [50, 50], partCounts: { 1: 2, 2: 2 } },
+          { _id: 'p-other', name: 'Other Study', labels: ['B'], splitRatios: [100], partCounts: { 1: 1 } }
+        ]
+      });
+    }
+    if (url.pathname === '/api/images') {
+      const pid = url.searchParams.get('projectId');
+      const partId = url.searchParams.get('partId');
+      requestedQueries.push({ pid, partId });
+      const filtered = allImages.filter((img) => {
+        if (pid && img.projectId._id !== pid) return false;
+        if (partId && img.partId !== partId) return false;
+        return true;
+      });
+      return route.fulfill({
+        json: { totalImages: filtered.length, totalPages: 1, currentPage: 1, images: filtered }
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/image-management');
+  await expect(page.getByText('part1_a.png')).toBeVisible();
+  await expect(page.getByLabel('Lọc theo phần ảnh')).toHaveCount(0);
+
+  await page.getByLabel('Lọc theo dự án').selectOption('p-split');
+  const partSelect = page.getByLabel('Lọc theo phần ảnh');
+  await expect(partSelect).toBeVisible();
+  await expect(partSelect.locator('option', { hasText: 'Phần 1 (2 ảnh)' })).toHaveCount(1);
+  await expect(partSelect.locator('option', { hasText: 'Phần 2 (2 ảnh)' })).toHaveCount(1);
+
+  await partSelect.selectOption('2');
+  await expect(page.getByText('part2_b.png')).toBeVisible();
+  await expect(page.getByText('part1_a.png')).toHaveCount(0);
+  await expect(page.getByText(/Split Study\s*·\s*Phần 2/)).toBeVisible();
+  expect(requestedQueries.some((q) => q.pid === 'p-split' && q.partId === '2')).toBe(true);
+
+  await page.getByLabel('Lọc theo dự án').selectOption('p-other');
+  await expect(page.getByText('other_c.png')).toBeVisible();
+  await expect(partSelect).toHaveValue('all');
+  expect(requestedQueries.some((q) => q.pid === 'p-other' && q.partId === null)).toBe(true);
+});
+
+test('ProjectManagement supports even-parts 1,000/7 split, separates actual vs projected preview, and shows splitPending recovery banner', async ({ page }) => {
+  await seedAdminAuth(page);
+  const putPayloads = [];
+  const pSkewed = '607f1f77bcf86cd799439501';
+  const pPending = '607f1f77bcf86cd799439502';
+  const projects = [
+    {
+      _id: pSkewed,
+      name: 'Thousand Study',
+      labels: ['A'],
+      taskTypes: ['classification'],
+      splitRatios: [50, 50],
+      splitPercent: 50,
+      imagesPerPart: null,
+      evenPartCount: null,
+      imageCount: 1000,
+      partCounts: { 1: 600, 2: 400 },
+      splitPending: false
+    },
+    {
+      _id: pPending,
+      name: 'Interrupted Study',
+      labels: ['B'],
+      taskTypes: ['classification'],
+      splitRatios: [50, 50],
+      splitPercent: 50,
+      imagesPerPart: null,
+      evenPartCount: null,
+      imageCount: 4,
+      partCounts: { 1: 2, 2: 2 },
+      splitPending: true
+    }
+  ];
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === '/api/projects' && req.method() === 'GET') {
+      return route.fulfill({ json: projects });
+    }
+    if (url.pathname === '/api/users' && req.method() === 'GET') {
+      return route.fulfill({ json: [{ _id: 'u1', username: 'rater1', role: 'user', projectPermissions: [] }] });
+    }
+    if (url.pathname === `/api/projects/${pSkewed}` && req.method() === 'PUT') {
+      putPayloads.push(req.postDataJSON());
+      return route.fulfill({ json: { project: projects[0], permissionsRevoked: true } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/project-management');
+  await expect(page.getByText('Chờ chia lại')).toBeVisible();
+
+  // Separate actual vs projected boxes for skewed percentage project
+  const actualBox = page.getByRole('region', { name: 'Phân bố hiện tại (đã lưu)' });
+  const projectedBox = page.getByRole('region', { name: 'Dự kiến sau khi chia lại' });
+  await expect(actualBox).toContainText('Phần 1: 600 ảnh');
+  await expect(actualBox).toContainText('Phần 2: 400 ảnh');
+  await expect(projectedBox).toContainText('Phần 1 (500 ảnh, 50%): 1-500');
+  await expect(projectedBox).toContainText('giữ nguyên phần khi upload thêm');
+
+  // Switch to evenParts mode and enter 7 parts for 1,000 images
+  await page.getByRole('button', { name: 'Chia đều theo số phần' }).click();
+  await page.getByLabel('Số phần muốn chia đều (1–100)').fill('7');
+  await expect(projectedBox).toContainText('Phần 1 (143 ảnh): 1-143');
+  await expect(projectedBox).toContainText('Phần 7 (142 ảnh): 859-1000');
+  await expect(projectedBox).toContainText('thu hồi quyền phần cũ');
+
+  await page.getByRole('button', { name: 'Lưu cấu hình chia' }).click();
+  await expect.poll(() => putPayloads.length).toBe(1);
+  expect(putPayloads[0]).toEqual({ evenPartCount: 7, imagesPerPart: null, splitRatios: [] });
+
+  // Select splitPending project -> recovery banner visible & grant button disabled
+  await page.getByText('Interrupted Study').click();
+  await expect(page.getByText('Dự án đang chờ khôi phục chia phần')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Lưu quyền user' })).toBeDisabled();
+});

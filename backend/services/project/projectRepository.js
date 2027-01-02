@@ -287,7 +287,7 @@ const grantUserProjectAccessAtomic = (userId, projectObjId, normalizedPartIds) =
 const findRefreshedUser = (userId) => User.findById(userId)
   .select('-password')
   .populate('allowedProjects', 'name')
-  .populate('projectPermissions.projectId', 'name splitPercent splitRatios');
+  .populate('projectPermissions.projectId', 'name splitPercent splitRatios imagesPerPart evenPartCount');
 
 const removeProjectFromUsers = async (projectId) => {
   await User.updateMany(

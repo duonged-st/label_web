@@ -14,7 +14,7 @@ const buildUserImageAccessClauses = (
   user,
   requestedProjectId = null,
   projectsById = null,
-  { includeNullPart = false } = {}
+  { includeNullPart = false, requestedPartId = null } = {}
 ) => {
   const candidateIds = requestedProjectId
     ? [normalizeId(requestedProjectId)].filter(Boolean)
@@ -25,6 +25,14 @@ const buildUserImageAccessClauses = (
     const project = projectsById instanceof Map ? projectsById.get(pid) : null;
     const access = getEffectiveProjectAccess(user, project || pid);
     if (!access.hasAccess) continue;
+    if (requestedProjectId && requestedPartId) {
+      if (!access.allParts && !access.partIds.includes(requestedPartId)) continue;
+      clauses.push({
+        projectId: toObjectId(pid),
+        partId: includeNullPart ? { $in: [requestedPartId, null] } : requestedPartId
+      });
+      continue;
+    }
     if (access.allParts) {
       clauses.push({ projectId: toObjectId(pid) });
       continue;
@@ -121,6 +129,7 @@ const getActiveModeLabels = (image, annotationType) => {
 const parseImageListQuery = (queryParams = {}, isAdmin = false) => {
   const {
     projectId,
+    partId,
     status,
     label,
     search = '',
@@ -130,6 +139,19 @@ const parseImageListQuery = (queryParams = {}, isAdmin = false) => {
     personal = 'false',
     includePending = 'false'
   } = queryParams;
+
+  let normalizedPartId = '';
+  let invalidPartId = false;
+  if (projectId && partId !== undefined && partId !== null) {
+    const rawPartId = String(partId).trim();
+    if (rawPartId && rawPartId.toLowerCase() !== 'all') {
+      if (/^[1-9]\d*$/.test(rawPartId)) {
+        normalizedPartId = rawPartId;
+      } else {
+        invalidPartId = true;
+      }
+    }
+  }
 
   const isAllLimit = String(limit).toLowerCase() === 'all';
   // Non-admin scope is always strictly personal regardless of any `personal` query parameter.
@@ -153,6 +175,8 @@ const parseImageListQuery = (queryParams = {}, isAdmin = false) => {
 
   return {
     projectId,
+    normalizedPartId,
+    invalidPartId,
     status,
     isAllLimit,
     isPersonalView,

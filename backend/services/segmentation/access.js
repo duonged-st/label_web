@@ -4,8 +4,16 @@ const Image = require('../../models/Image');
 const Project = require('../../models/Project');
 const { canUserAccessImage } = require('../../utils/imageParts');
 const { buildClassCatalog } = require('../../utils/segmentationValidation');
-const { getEffectiveProjectAccess, normalizeRole } = require('../../utils/projectAccess');
+const { SPLIT_PENDING_MESSAGE, getEffectiveProjectAccess, normalizeRole } = require('../../utils/projectAccess');
+const { loadFreshUser } = require('../../utils/freshUser');
 const { throwHttpError: fail } = require('../../utils/httpError');
+
+const requireFreshUser = async (user) => {
+  if (!user) fail(401, 'Vui lòng đăng nhập.');
+  const freshUser = await loadFreshUser(user);
+  if (!freshUser) fail(403, 'Tài khoản không còn tồn tại.');
+  return freshUser;
+};
 
 const requireReviewer = (user) => {
   if (!user) fail(401, 'Vui lòng đăng nhập.');
@@ -18,8 +26,11 @@ const projectAccess = async (user, projectId) => {
   if (!user) fail(401, 'Vui lòng đăng nhập.');
   const project = await Project.findById(projectId, '+splitPending');
   if (!project) fail(404, 'Không tìm thấy dataset.');
-  if (normalizeRole(user.role) !== 'admin' && !getEffectiveProjectAccess(user, project).hasAccess) {
-    fail(403, 'Bạn không có quyền truy cập dataset này.');
+  if (normalizeRole(user.role) !== 'admin') {
+    const access = getEffectiveProjectAccess(user, project);
+    if (!access.hasAccess) {
+      fail(403, access.source === 'split_pending' ? SPLIT_PENDING_MESSAGE : 'Bạn không có quyền truy cập dataset này.');
+    }
   }
   return project;
 };
@@ -75,6 +86,7 @@ const hashClassCatalog = (classes) => createHash('sha256')
 
 module.exports = {
   fail,
+  requireFreshUser,
   requireReviewer,
   projectAccess,
   accessImage,

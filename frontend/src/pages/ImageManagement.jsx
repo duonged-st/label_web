@@ -40,6 +40,9 @@ export default function ImageManagement() {
           onStatusChange={state.handleStatusChange}
           filterCategory={state.filterCategory}
           onCategoryChange={state.handleCategoryChange}
+          filterPart={state.filterPart}
+          onPartChange={state.handlePartChange}
+          partOptions={state.partOptions}
           filterLabel={state.filterLabel}
           onLabelChange={state.handleLabelChange}
           projects={state.projects}

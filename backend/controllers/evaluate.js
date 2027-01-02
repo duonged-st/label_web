@@ -3,9 +3,13 @@ const Evaluation = require('../models/Evaluation');
 const Image = require('../models/Image');
 const Project = require('../models/Project');
 const { hasProjectAccess, normalizeRole } = require('../middleware/authmiddleware');
+const { SPLIT_PENDING_MESSAGE, getEffectiveProjectAccess } = require('../utils/projectAccess');
+const { loadFreshUser } = require('../utils/freshUser');
 const { canUserAccessImage } = require('../utils/imageParts');
 const { withProjectWriteLock } = require('../utils/projectWriteLock');
 const router = express.Router();
+
+const PROJECT_SELECT = 'labels splitPercent splitRatios imagesPerPart evenPartCount partSequence +splitPending';
 
 router.post('/evaluate', async (req, res) => {
   const { imageId, projectId, finalLabels } = req.body;
@@ -22,6 +26,10 @@ router.post('/evaluate', async (req, res) => {
     }
 
     const result = await withProjectWriteLock(projectId, async () => {
+      const freshUser = await loadFreshUser(req.user);
+      if (!freshUser) return { status: 403, message: 'Tài khoản không còn tồn tại!' };
+      const freshRole = normalizeRole(freshUser.role);
+
       const image = await Image.findById(imageId).select('projectId partId deletionPending');
       if (!image) return { status: 404, message: 'Không tìm thấy ảnh!' };
       if (image.deletionPending) return { status: 409, message: 'Ảnh đang được xóa, không thể gán nhãn.' };
@@ -29,10 +37,16 @@ router.post('/evaluate', async (req, res) => {
         return { status: 400, message: 'Ảnh không thuộc dự án đã chọn!' };
       }
 
-      const project = await Project.findById(projectId).select('labels splitPercent splitRatios imagesPerPart partSequence +splitPending');
+      const project = await Project.findById(projectId).select(PROJECT_SELECT);
       if (!project) return { status: 404, message: 'Không tìm thấy dự án!' };
-      if (userRole !== 'admin' && !(await canUserAccessImage(req.user, project, image))) {
-        return { status: 403, message: 'Bạn không có quyền gán nhãn cho phần này của dự án!' };
+      if (freshRole !== 'admin') {
+        const access = getEffectiveProjectAccess(freshUser, project);
+        if (access.source === 'split_pending') {
+          return { status: 403, message: SPLIT_PENDING_MESSAGE };
+        }
+        if (!(await canUserAccessImage(freshUser, project, image))) {
+          return { status: 403, message: 'Bạn không có quyền gán nhãn cho phần này của dự án!' };
+        }
       }
 
       req.activityImage = { projectId: image.projectId, imageId: image._id };
@@ -63,28 +77,32 @@ router.post('/evaluate', async (req, res) => {
 router.delete('/evaluate/:imageId', async (req, res) => {
   try {
     const { imageId } = req.params;
-    const userRole = normalizeRole(req.user?.role);
     const currentImage = await Image.findById(imageId).select('projectId');
     if (!currentImage) return res.status(404).json({ message: 'Không tìm thấy ảnh!' });
 
     const result = await withProjectWriteLock(currentImage.projectId, async () => {
+      const freshUser = await loadFreshUser(req.user);
+      if (!freshUser) return { status: 403, message: 'Tài khoản không còn tồn tại!' };
+      const freshRole = normalizeRole(freshUser.role);
+
       const image = await Image.findById(imageId).select('projectId partId deletionPending');
       if (!image) return { status: 404, message: 'Không tìm thấy ảnh!' };
       if (image.deletionPending) return { status: 409, message: 'Ảnh đang được xóa, không thể reset nhãn.' };
 
-      if (!req.user || (userRole !== 'admin' && !hasProjectAccess(req.user, image.projectId))) {
-        return { status: 403, message: 'Bạn không có quyền thao tác trên dự án này!' };
-      }
-
-      if (userRole !== 'admin') {
-        const project = await Project.findById(image.projectId).select('splitPercent splitRatios imagesPerPart partSequence +splitPending');
-        if (!project || !(await canUserAccessImage(req.user, project, image))) {
+      if (freshRole !== 'admin') {
+        const project = await Project.findById(image.projectId).select(PROJECT_SELECT);
+        if (!project) return { status: 404, message: 'Không tìm thấy dự án!' };
+        const access = getEffectiveProjectAccess(freshUser, project);
+        if (access.source === 'split_pending') {
+          return { status: 403, message: SPLIT_PENDING_MESSAGE };
+        }
+        if (!(await canUserAccessImage(freshUser, project, image))) {
           return { status: 403, message: 'Bạn không có quyền reset nhãn của phần này!' };
         }
       }
 
       req.activityImage = { projectId: image.projectId, imageId: image._id };
-      const deletedEvaluation = await Evaluation.findOneAndDelete({ imageId, userId: req.user.userId });
+      const deletedEvaluation = await Evaluation.findOneAndDelete({ imageId, userId: freshUser.userId });
       if (!deletedEvaluation) return { status: 404, message: 'Ảnh này chưa được gán nhãn!' };
       req.audit?.('clear_labels', { imageId, projectId: image.projectId, before: deletedEvaluation.finalLabels, after: [] });
       return { status: 200, message: 'Reset thành công' };

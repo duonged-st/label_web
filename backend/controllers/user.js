@@ -8,9 +8,54 @@ const Project = require('../models/Project');
 const Image = require('../models/Image');
 const { normalizeId, isSinglePartProject } = require('../utils/projectAccess');
 const { getProjectValidPartIds } = require('../utils/imageParts');
+const { withProjectWriteLocks } = require('../utils/projectWriteLock');
 const { validateAccountCredentials, normalizeManagedRole, validateNewPassword } = require('../utils/accountSecurity');
 const { verifyAdmin } = require('../middleware/authmiddleware');
 const router = express.Router();
+
+const POPULATE_PROJECT_PERM_FIELDS = 'name splitPercent splitRatios imagesPerPart evenPartCount';
+
+const collectUserProjectIds = (userDoc) => {
+  const ids = [];
+  if (Array.isArray(userDoc?.allowedProjects)) {
+    userDoc.allowedProjects.forEach((p) => { const id = normalizeId(p); if (id) ids.push(id); });
+  }
+  if (Array.isArray(userDoc?.projectPermissions)) {
+    userDoc.projectPermissions.forEach((entry) => {
+      const id = normalizeId(entry?.projectId);
+      if (id) ids.push(id);
+    });
+  }
+  return normalizeProjectIdList(ids);
+};
+
+const extractPermissionPartsMap = (userDoc) => new Map(
+  (Array.isArray(userDoc?.projectPermissions) ? userDoc.projectPermissions : [])
+    .map((entry) => [
+      normalizeId(entry?.projectId),
+      Array.from(new Set(
+        (Array.isArray(entry?.partIds) ? entry.partIds : [])
+          .map((partId) => String(partId ?? '').trim())
+          .filter(Boolean)
+      )).sort()
+    ])
+    .filter(([id]) => Boolean(id))
+);
+
+const haveUserProjectPermissionsChanged = (beforeUser, afterUser) => {
+  const beforeAllowed = new Set(normalizeProjectIdList(beforeUser?.allowedProjects));
+  const afterAllowed = new Set(normalizeProjectIdList(afterUser?.allowedProjects));
+  const beforePerms = extractPermissionPartsMap(beforeUser);
+  const afterPerms = extractPermissionPartsMap(afterUser);
+  const allProjectIds = new Set([...beforeAllowed, ...afterAllowed, ...beforePerms.keys(), ...afterPerms.keys()]);
+  for (const pid of allProjectIds) {
+    if (beforeAllowed.has(pid) !== afterAllowed.has(pid)) return true;
+    const prevKey = beforePerms.has(pid) ? beforePerms.get(pid).join(',') : null;
+    const nextKey = afterPerms.has(pid) ? afterPerms.get(pid).join(',') : null;
+    if (prevKey !== nextKey) return true;
+  }
+  return false;
+};
 
 const normalizeProjectIdList = (projectIds) => Array.from(new Set(
   (Array.isArray(projectIds) ? projectIds : [])
@@ -88,7 +133,7 @@ const validateAllowedProjects = async (projectIds) => {
   }
 
   const projects = await Project.find({ _id: { $in: normalizedProjectIds } })
-    .select('_id splitPending').lean();
+    .select('_id +splitPending').lean();
 
   if (projects.length !== normalizedProjectIds.length) {
     return { error: 'Một hoặc nhiều dự án được cấp quyền không tồn tại.' };
@@ -115,7 +160,7 @@ const buildSyncedProjectPermissions = async (allowedProjectIds, existingPermissi
   }
 
   const projects = await Project.find({ _id: { $in: normalizedAllowedProjectIds } })
-    .select('_id name splitRatios splitPercent imagesPerPart partSequence +splitPending');
+    .select('_id name splitRatios splitPercent imagesPerPart evenPartCount partSequence +splitPending');
   const projectMap = new Map(projects.map((project) => [normalizeId(project._id), project]));
 
   const existingAllowedSet = new Set(normalizeProjectIdList(existingAllowedProjects));
@@ -193,8 +238,9 @@ const buildSyncedProjectPermissions = async (allowedProjectIds, existingPermissi
     }
 
     // Case 4: No valid existing partIds (new grant, revoked empty, stale invalid, or unscoped legacy on split project).
+    // On PUT /users/:id (!isCreate), do NOT infer an active grant from !existingAllowedSet.has(projectId),
+    // otherwise a concurrent/recent re-split revocation on a single-part project would be resurrected.
     const adminActivelyRequested = isCreate
-      || !existingAllowedSet.has(projectId)
       || confirmedSet.has(projectId)
       || confirmAllPartsSet.has(projectId);
 
@@ -239,9 +285,9 @@ const buildSyncedProjectPermissions = async (allowedProjectIds, existingPermissi
 router.get('/users', verifyAdmin, async (req, res) => {
   try {
     const users = await User.find()
-      .select('-password')  
+      .select('-password')
       .populate('allowedProjects', 'name')
-      .populate('projectPermissions.projectId', 'name splitPercent splitRatios');   
+      .populate('projectPermissions.projectId', POPULATE_PROJECT_PERM_FIELDS);
     res.status(200).json(users);
   } catch (error) {
     console.error("Lỗi lấy danh sách user:", error);
@@ -261,14 +307,15 @@ router.post('/users', verifyAdmin, async (req, res) => {
   }
 
   try {
-    const projectValidation = await validateAllowedProjects(req.body?.allowedProjects);
-    if (projectValidation.error) {
-      return res.status(400).json({ message: projectValidation.error });
+    const requestedIds = normalizeProjectIdList(req.body?.allowedProjects);
+    const initialProjectValidation = await validateAllowedProjects(requestedIds);
+    if (initialProjectValidation.error) {
+      return res.status(400).json({ message: initialProjectValidation.error });
     }
 
     const explicitPermValidation = parseExplicitProjectPermissions(
       req.body?.projectPermissions,
-      projectValidation.projectIds
+      initialProjectValidation.projectIds
     );
     if (explicitPermValidation.error) {
       return res.status(400).json({ message: explicitPermValidation.error });
@@ -284,29 +331,48 @@ router.post('/users', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: 'Tên đăng nhập đã tồn tại!' });
     }
 
+    // Hash password before acquiring project locks so bcrypt never stalls split/access operations.
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
-    const syncResult = await buildSyncedProjectPermissions(projectValidation.projectIds, [], {
-      explicitPermissions: explicitPermValidation.map,
-      confirmAllPartsProjectIds: confirmAllValidation.projectIds,
-      isCreate: true
+
+    const createOutcome = await withProjectWriteLocks(requestedIds, async () => {
+      const projectValidation = await validateAllowedProjects(requestedIds);
+      if (projectValidation.error) {
+        return { status: 400, message: projectValidation.error };
+      }
+
+      const duplicateCheck = await User.findOne({ username }).select('_id');
+      if (duplicateCheck) {
+        return { status: 400, message: 'Tên đăng nhập đã tồn tại!' };
+      }
+
+      const syncResult = await buildSyncedProjectPermissions(projectValidation.projectIds, [], {
+        explicitPermissions: explicitPermValidation.map,
+        confirmAllPartsProjectIds: confirmAllValidation.projectIds,
+        isCreate: true
+      });
+      if (syncResult.error) {
+        return { status: 400, message: syncResult.error };
+      }
+
+      const createdUser = await User.create({
+        username,
+        password: hashedPassword,
+        role: normalizedRole,
+        allowedProjects: syncResult.allowedProjectIds,
+        projectPermissions: syncResult.projectPermissions
+      });
+      return { status: 201, createdUserId: createdUser._id };
     });
-    if (syncResult.error) {
-      return res.status(400).json({ message: syncResult.error });
+
+    if (createOutcome.status !== 201) {
+      return res.status(createOutcome.status).json({ message: createOutcome.message });
     }
 
-    const createdUser = await User.create({
-      username,
-      password: hashedPassword,
-      role: normalizedRole,
-      allowedProjects: syncResult.allowedProjectIds,
-      projectPermissions: syncResult.projectPermissions
-    });
-
-    const user = await User.findById(createdUser._id)
+    const user = await User.findById(createOutcome.createdUserId)
       .select('-password')
       .populate('allowedProjects', 'name')
-      .populate('projectPermissions.projectId', 'name splitPercent splitRatios');
+      .populate('projectPermissions.projectId', POPULATE_PROJECT_PERM_FIELDS);
 
     req.audit?.('user_create', { targetUserId: user._id, after: [user.role] });
     return res.status(201).json({ message: 'Tạo tài khoản thành công!', user });
@@ -405,14 +471,15 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: 'Vai trò phải là user, reviewer hoặc admin.' });
     }
 
-    const projectValidation = await validateAllowedProjects(allowedProjects);
-    if (projectValidation.error) {
-      return res.status(400).json({ message: projectValidation.error });
+    const requestedIds = normalizeProjectIdList(allowedProjects);
+    const invalidRequestedId = requestedIds.find((projectId) => !mongoose.isValidObjectId(projectId));
+    if (invalidRequestedId) {
+      return res.status(400).json({ message: 'Danh sách dự án chứa mã không hợp lệ.' });
     }
 
     const explicitPermValidation = parseExplicitProjectPermissions(
       projectPermissions,
-      projectValidation.projectIds
+      requestedIds
     );
     if (explicitPermValidation.error) {
       return res.status(400).json({ message: explicitPermValidation.error });
@@ -428,54 +495,109 @@ router.put('/users/:id', verifyAdmin, async (req, res) => {
       return res.status(400).json({ message: confirmAllValidation.error });
     }
 
-    const existingUser = await User.findById(userId).select('projectPermissions role allowedProjects');
-    if (!existingUser) {
+    const preLockUser = await User.findById(userId).select('projectPermissions role allowedProjects');
+    if (!preLockUser) {
       return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
     }
 
-    const syncResult = await buildSyncedProjectPermissions(
-      projectValidation.projectIds,
-      existingUser.projectPermissions,
-      {
-        existingAllowedProjects: existingUser.allowedProjects,
-        explicitPermissions: explicitPermValidation.map,
-        confirmedProjectIds: confirmedValidation.projectIds,
-        confirmAllPartsProjectIds: confirmAllValidation.projectIds
+    let lockIds = normalizeProjectIdList([...requestedIds, ...collectUserProjectIds(preLockUser)]);
+    let updateOutcome = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const lockIdSet = new Set(lockIds);
+      const attemptResult = await withProjectWriteLocks(lockIds, async () => {
+        const existingUser = await User.findById(userId).select('projectPermissions role allowedProjects');
+        if (!existingUser) {
+          return { status: 404, message: 'Không tìm thấy người dùng này!' };
+        }
+
+        const freshUserProjectIds = collectUserProjectIds(existingUser);
+        const missingLockIds = freshUserProjectIds.filter((pid) => !lockIdSet.has(pid));
+        if (missingLockIds.length > 0) {
+          return { retryWith: normalizeProjectIdList([...lockIds, ...missingLockIds]) };
+        }
+
+        if (haveUserProjectPermissionsChanged(preLockUser, existingUser)) {
+          return {
+            status: 409,
+            message: 'Quyền dự án của người dùng vừa thay đổi (có thể do chia lại dự án). Vui lòng tải lại trước khi cập nhật.'
+          };
+        }
+
+        const projectValidation = await validateAllowedProjects(requestedIds);
+        if (projectValidation.error) {
+          return { status: 400, message: projectValidation.error };
+        }
+
+        const syncResult = await buildSyncedProjectPermissions(
+          projectValidation.projectIds,
+          existingUser.projectPermissions,
+          {
+            existingAllowedProjects: existingUser.allowedProjects,
+            explicitPermissions: explicitPermValidation.map,
+            confirmedProjectIds: confirmedValidation.projectIds,
+            confirmAllPartsProjectIds: confirmAllValidation.projectIds
+          }
+        );
+        if (syncResult.error) {
+          return { status: 400, message: syncResult.error };
+        }
+
+        const updatedUser = await User.findByIdAndUpdate(
+          userId,
+          {
+            role: normalizedRole,
+            allowedProjects: syncResult.allowedProjectIds,
+            projectPermissions: syncResult.projectPermissions
+          },
+          { new: true }
+        )
+          .select('-password')
+          .populate('allowedProjects', 'name')
+          .populate('projectPermissions.projectId', POPULATE_PROJECT_PERM_FIELDS);
+
+        if (!updatedUser) {
+          return { status: 404, message: 'Không tìm thấy người dùng này!' };
+        }
+
+        return {
+          status: 200,
+          updatedUser,
+          existingUser,
+          nextAllowedProjectIds: syncResult.allowedProjectIds
+        };
+      });
+
+      if (attemptResult?.retryWith) {
+        lockIds = attemptResult.retryWith;
+        continue;
       }
-    );
-    if (syncResult.error) {
-      return res.status(400).json({ message: syncResult.error });
+      updateOutcome = attemptResult;
+      break;
     }
 
-    const updatedUser = await User.findByIdAndUpdate(
-      userId,
-      {
-        role: normalizedRole,
-        allowedProjects: syncResult.allowedProjectIds,
-        projectPermissions: syncResult.projectPermissions
-      },
-      { new: true }
-    )
-      .select('-password')
-      .populate('allowedProjects', 'name')
-      .populate('projectPermissions.projectId', 'name splitPercent splitRatios');
-
-    if (!updatedUser) {
-      return res.status(404).json({ message: 'Không tìm thấy người dùng này!' });
+    if (!updateOutcome) {
+      return res.status(409).json({
+        message: 'Quyền dự án của người dùng thay đổi liên tục. Vui lòng thử lại.'
+      });
     }
+    if (updateOutcome.status !== 200) {
+      return res.status(updateOutcome.status).json({ message: updateOutcome.message });
+    }
+
+    const { updatedUser, existingUser, nextAllowedProjectIds } = updateOutcome;
     req.audit?.('user_edit', {
       targetUserId: updatedUser._id,
       before: [existingUser.role, ...existingUser.allowedProjects.map(String)],
-      after: [updatedUser.role, ...syncResult.allowedProjectIds.map(String)]
+      after: [updatedUser.role, ...nextAllowedProjectIds.map(String)]
     });
-    res.status(200).json({ 
-      message: 'Cập nhật phân quyền thành công!', 
-      user: updatedUser 
+    res.status(200).json({
+      message: 'Cập nhật phân quyền thành công!',
+      user: updatedUser
     });
   } catch (error) {
     console.error("Lỗi cập nhật user:", error);
     res.status(500).json({ message: 'Lỗi server khi cập nhật quyền' });
-  } 
+  }
 });
 
 router.delete('/users/:id', verifyAdmin, async (req, res) => {
